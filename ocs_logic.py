@@ -85,7 +85,6 @@ CC = [
 ]
 
 BCC = [
-    "mep252764@mech.iitd.ac.in",
     "amanvprajapati8@gmail.com",
 ]
 
