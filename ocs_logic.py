@@ -82,6 +82,7 @@ FROM_NAME = os.environ.get(
 CC = [
     "placement@admin.iitd.ac.in",
     "esn252272@iitd.ac.in",
+    "mee252753@mech.iitd.ac.in",
 ]
 
 BCC = [
