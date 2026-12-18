@@ -1039,6 +1039,8 @@ def send_one_via_roundcube(
     subject=None,
     body=None,
     brochure_path=None,
+    cc_list=None,
+    bcc_list=None,
 ):
     """
     Send one message through Roundcube.
@@ -1069,8 +1071,11 @@ def send_one_via_roundcube(
             recipients
         )
 
-        cc_field = ", ".join(CC)
-        bcc_field = ", ".join(BCC)
+        effective_cc = CC if cc_list is None else unique_emails(cc_list)
+        effective_bcc = BCC if bcc_list is None else unique_emails(bcc_list)
+
+        cc_field = ", ".join(effective_cc)
+        bcc_field = ", ".join(effective_bcc)
 
         compose_id = getattr(
             session,
