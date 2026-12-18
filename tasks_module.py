@@ -4,20 +4,23 @@ tasks_module.py — Temporary modular task-assignment add-on for OCS Master.
 Features:
 - Admin panel (/admin/tasks), protected by APP_PASSWORD (mail_login_required):
   - Add / delete people (one unique personal access key per person).
+  - Control task scope per assignment:
+      * "Find HR Contact (SignalHire/Apollo) + Call & Mail"
+      * "HR Details Provided — Call & Mail Only" (with pre-filled HR Name,
+        Phone, and Email shared directly by the admin).
   - Email each person their personal access key + direct portal link + assigned
     tasks from the admin's IITD Roundcube account (no recruiter CC/BCC).
-  - Assign company pitching tasks from existing sheets (Design, Thermal,
-    Production, Industrial) and/or custom company names.
-  - Review all submissions in a dedicated Google Sheet tab without modifying
-    the existing pitching/call-log sheets.
+  - Send per-person or bulk reminder emails for pending/incomplete tasks.
+  - Review all submissions, see red "Needs Help" flags, and reply directly to
+    assignees' difficulty/blocker messages (with optional email notification).
 - Assignee portal (/tasks, /tasks/portal, /tasks/item/<task_id>):
   - Public entry unlocked via personal access key (or one-click email link).
   - Predefined two-part pitching workflow per company:
-      1) Find HR contacts, call/follow up, and submit/update status & notes
-         (re-openable anytime for follow-ups).
-      2) Send the standard OCS pitch email to the HR (after calling or
-         directly if no phone number is found), with the assignee's own email
-         automatically included in CC or BCC alongside standard OCS CC/BCC.
+      1) Contact research / calling & re-openable timestamped follow-up logs.
+      2) Official OCS pitch email sender (after calling or directly if no phone
+         number is found), requiring the assignee's own email in CC or BCC
+         alongside the standard OCS CC/BCC lists.
+  - Part 3: Built-in Difficulty / Help communication thread with the admin.
 
 Temporary toggle:
 - Set env var ENABLE_TASKS=0 to hide/disable all task routes without deleting
@@ -29,7 +32,6 @@ import os
 import secrets
 from datetime import datetime, timedelta, timezone
 from html import escape
-from urllib.parse import quote
 
 from flask import request, redirect, url_for, session
 
@@ -57,6 +59,7 @@ ASSIGNEE_HEADERS = [
     "Access Key",
     "Status",
     "Created At",
+    "Last Reminded At",
 ]
 
 ASSIGNMENT_HEADERS = [
@@ -66,6 +69,7 @@ ASSIGNMENT_HEADERS = [
     "Person Email",
     "Company Name",
     "Source Sheet",
+    "Task Scope",
     "Initial HR Contacts",
     "Admin Instructions",
     "Task Status",
@@ -80,8 +84,15 @@ ASSIGNMENT_HEADERS = [
     "Mail CC",
     "Mail BCC",
     "Brochure Attached",
+    "Help Requested",
+    "Communication / Blockers",
     "Created At",
     "Last Updated",
+]
+
+TASK_SCOPES = [
+    "Find HR Contact (SignalHire/Apollo) + Call & Mail",
+    "HR Details Provided — Call & Mail Only",
 ]
 
 TASK_STATUSES = [
@@ -148,7 +159,6 @@ def _ensure_sheet(wb, sheet_name, headers):
                 break
         if found is None:
             found = ws.max_column + 1 if ws.max_column >= 1 else 1
-            # Avoid overwriting col 1 if row 1 col 1 is empty on a brand-new sheet
             if ws.max_row == 0 or (
                 ws.max_column == 1
                 and not L.clean(ws.cell(row=1, column=1).value)
@@ -263,12 +273,42 @@ def _format_initial_contacts(contacts_list):
     }
 
 
+def _parse_custom_company_lines(raw_text, default_hr_name="", default_hr_phone="", default_hr_email=""):
+    """
+    Parse custom company lines. Each line can be either:
+      - Company Name
+      - Company Name | HR Name | HR Phone | HR Email
+    If a line has no pipe-separated HR details and default_hr_* values were
+    provided in the quick HR fields, those defaults are attached.
+    """
+    parsed = []
+    lines = [L.clean(line) for line in (raw_text or "").splitlines() if L.clean(line)]
+    for line in lines:
+        parts = [L.clean(p) for p in line.split("|")]
+        comp_name = parts[0]
+        if not comp_name:
+            continue
+        hr_name = parts[1] if len(parts) > 1 and parts[1] else L.clean(default_hr_name)
+        hr_phone = parts[2] if len(parts) > 2 and parts[2] else L.clean(default_hr_phone)
+        hr_email = parts[3] if len(parts) > 3 and parts[3] else L.clean(default_hr_email)
+        bits = [b for b in (hr_name, hr_phone, hr_email) if b]
+        parsed.append({
+            "company": comp_name,
+            "hr_name": hr_name,
+            "hr_phone": hr_phone,
+            "hr_email": hr_email,
+            "summary": " | ".join(bits),
+        })
+    return parsed
+
+
 def _send_key_email(
     password,
     person,
     portal_url,
     assigned_companies=None,
     instructions="",
+    task_scope="",
 ):
     """
     Send the personal access key & assigned task details from the admin's
@@ -288,6 +328,10 @@ def _send_key_email(
         "",
     ]
 
+    if task_scope:
+        lines.append(f"Task Scope: {task_scope}")
+        lines.append("")
+
     if assigned_companies:
         lines.append("Assigned Companies:")
         for idx, comp in enumerate(assigned_companies, 1):
@@ -300,12 +344,13 @@ def _send_key_email(
 
     lines.extend([
         "What you need to do for each company:",
-        "1. Find the HR contact details, call/reach out to them, and submit the contact details, call status, and any follow-up updates in the portal.",
-        "2. Send the official OCS hiring invitation email directly from the task page once you have the HR email (either after calling, or directly if you cannot find a phone number). Make sure your own email is kept in CC or BCC as prompted.",
+        "1. If HR details are not already provided, find them (e.g., via SignalHire / Apollo.io / LinkedIn). If HR details are already shared in the task, go straight to reaching out by phone and log your call status & follow-up updates.",
+        "2. Send the official OCS hiring invitation email directly from the task page once you have the HR email (either after calling, or directly if you cannot find a phone number). Keep your own email in CC or BCC as prompted.",
+        "3. If you face any difficulty or blocker on a company, use the 'Message Admin / Report Difficulty' box right inside the task page.",
         "",
         "You can re-open your tasks anytime using the same personal key to add follow-up details or update status.",
         "",
-        f"Regards,",
+        "Regards,",
         f"{L.FROM_NAME}",
         "Office of Career Services, IIT Delhi",
     ])
@@ -325,15 +370,153 @@ def _send_key_email(
     )
 
 
+def _send_reminder_email(
+    password,
+    person,
+    portal_url,
+    pending_tasks,
+    custom_note="",
+):
+    """
+    Send a reminder email to an assignee listing their open/incomplete tasks
+    and asking them to update status or report any difficulty.
+    """
+    name = person.get("Name") or "Team Member"
+    email_addr = person.get("Email")
+    access_key = person.get("Access Key")
+
+    lines = [
+        f"Hi {name},",
+        "",
+        "This is a gentle reminder to complete your pending OCS IIT Delhi pitching task(s) and update their latest status on the portal.",
+        "",
+    ]
+
+    if custom_note:
+        lines.append(f"Note from Admin: {custom_note}")
+        lines.append("")
+
+    lines.append(f"Pending Companies ({len(pending_tasks)}):")
+    for idx, t in enumerate(pending_tasks, 1):
+        t_stat = t.get("Task Status") or "Pending"
+        c_stat = t.get("Call Status") or "Not Called"
+        m_stat = "Mailed" if t.get("Mail Sent", "").upper().startswith("SENT") else "Not Mailed"
+        lines.append(f"  {idx}. {t['Company Name']} — [{t_stat} | {c_stat} | {m_stat}]")
+
+    lines.extend([
+        "",
+        f"Your Personal Access Key: {access_key}",
+        f"Direct Portal Link: {portal_url}",
+        "",
+        "If you are stuck or unable to find a contact for any company, please flag it using the 'Report Difficulty / Message Admin' box inside that task so we can help.",
+        "",
+        "Regards,",
+        f"{L.FROM_NAME}",
+        "Office of Career Services, IIT Delhi",
+    ])
+
+    subject = f"Reminder: Please Update Your OCS Pitching Tasks ({len(pending_tasks)} Pending)"
+    body = "\n".join(lines)
+
+    L.send_one_via_roundcube(
+        password=password,
+        recipients=[email_addr],
+        company="",
+        subject=subject,
+        body=body,
+        brochure_path=None,
+        cc_list=[],
+        bcc_list=[],
+    )
+
+
+def _send_admin_reply_email(password, person, task, reply_text, task_url):
+    """Email the assignee when the admin replies to their difficulty/question."""
+    name = person.get("Name") or "Team Member"
+    email_addr = person.get("Email")
+    lines = [
+        f"Hi {name},",
+        "",
+        f"Reply from Admin regarding your task for {task['Company Name']}:",
+        "",
+        reply_text,
+        "",
+        f"Open Task: {task_url}",
+        f"Your Access Key: {person.get('Access Key')}",
+        "",
+        "Regards,",
+        f"{L.FROM_NAME}",
+        "Office of Career Services, IIT Delhi",
+    ]
+    L.send_one_via_roundcube(
+        password=password,
+        recipients=[email_addr],
+        company="",
+        subject=f"OCS Task Update — {task['Company Name']}",
+        body="\n".join(lines),
+        brochure_path=None,
+        cc_list=[],
+        bcc_list=[],
+    )
+
+
+def _send_help_alert_to_admin(password, person, task, message_text, admin_url):
+    """Best-effort email alert to admin (FROM_ADDR) when an assignee reports a difficulty."""
+    lines = [
+        f"{person.get('Name')} ({person.get('Email')}) reported a difficulty / sent a message on the OCS Task Portal:",
+        "",
+        f"Company: {task['Company Name']}",
+        f"Task Status: {task.get('Task Status') or 'Pending'} | Call Status: {task.get('Call Status') or 'Not Called'}",
+        "",
+        "Message:",
+        message_text,
+        "",
+        f"Review & reply in Task Manager: {admin_url}",
+    ]
+    L.send_one_via_roundcube(
+        password=password,
+        recipients=[L.FROM_ADDR],
+        company="",
+        subject=f"[OCS Task Help] {person.get('Name')} — {task['Company Name']}",
+        body="\n".join(lines),
+        brochure_path=None,
+        cc_list=[],
+        bcc_list=[],
+    )
+
+
 def _status_badge(status):
     s = (status or "").strip().lower()
     if s in {"completed", "sent"}:
         cls = "sent"
-    elif s in {"in progress"}:
-        cls = ""
     else:
         cls = ""
     return f"<span class='tag {cls}'>{escape(status or 'Pending')}</span>"
+
+
+def _scope_options_html(selected=None):
+    return "".join(
+        f"<option value='{escape(opt)}' {'selected' if opt == selected else ''}>{escape(opt)}</option>"
+        for opt in TASK_SCOPES
+    )
+
+
+def _render_thread_html(thread_text):
+    if not thread_text:
+        return "<p class='muted' style='margin:4px 0;'>No messages yet.</p>"
+    lines_html = ""
+    for line in thread_text.splitlines():
+        if not line.strip():
+            continue
+        is_admin = "] Admin:" in line
+        bg = "#eef4ff" if is_admin else "#fff8e1"
+        border = "#c7dafc" if is_admin else "#ffe08a"
+        lines_html += (
+            f"<div style='background:{bg};border:1px solid {border};"
+            f"border-radius:6px;padding:7px 9px;margin-bottom:6px;font-size:13px;'>"
+            f"{escape(line)}</div>"
+        )
+    return lines_html
 
 
 # =====================================================================
@@ -410,18 +593,23 @@ def register_task_routes(
         mailed_tasks = sum(
             1 for t in active_tasks if t.get("Mail Sent", "").upper().startswith("SENT")
         )
+        help_tasks = sum(
+            1 for t in active_tasks if t.get("Help Requested", "").lower() == "yes"
+        )
         pending_tasks = total_tasks - completed_tasks
 
         # Build per-person task counts
         counts = {}
         for t in active_tasks:
             pid = t.get("Person ID", "")
-            c = counts.setdefault(pid, {"total": 0, "done": 0, "mailed": 0})
+            c = counts.setdefault(pid, {"total": 0, "done": 0, "mailed": 0, "help": 0})
             c["total"] += 1
             if t.get("Task Status", "").lower() == "completed":
                 c["done"] += 1
             if t.get("Mail Sent", "").upper().startswith("SENT"):
                 c["mailed"] += 1
+            if t.get("Help Requested", "").lower() == "yes":
+                c["help"] += 1
 
         # Render active people cards
         people_html = ""
@@ -430,23 +618,32 @@ def register_task_routes(
         else:
             for p in active_people:
                 pid = p["Person ID"]
-                st = counts.get(pid, {"total": 0, "done": 0, "mailed": 0})
+                st = counts.get(pid, {"total": 0, "done": 0, "mailed": 0, "help": 0})
                 portal_link = url_for(
                     "task_portal_entry",
                     key=p["Access Key"],
                     _external=True,
                 )
+                reminded_str = (
+                    f" · Last reminded: {escape(p['Last Reminded At'])}"
+                    if p.get("Last Reminded At")
+                    else ""
+                )
+                help_pill = (
+                    f"<span class='tag fail'>{st['help']} needs help</span>"
+                    if st["help"] > 0
+                    else ""
+                )
                 people_html += f"""
                 <div style="border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:10px;">
-                  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
-                    <div>
-                      <strong>{escape(p['Name'])}</strong>
-                      <div class="muted">{escape(p['Email'])}</div>
-                      <div style="margin-top:4px;font-size:13px;">
-                        Key: <code>{escape(p['Access Key'])}</code>
-                        <span class="tag">{st['done']}/{st['total']} done</span>
-                        <span class="tag sent">{st['mailed']} mailed</span>
-                      </div>
+                  <div>
+                    <strong>{escape(p['Name'])}</strong>
+                    <div class="muted">{escape(p['Email'])}{reminded_str}</div>
+                    <div style="margin-top:4px;font-size:13px;">
+                      Key: <code>{escape(p['Access Key'])}</code>
+                      <span class="tag">{st['done']}/{st['total']} done</span>
+                      <span class="tag sent">{st['mailed']} mailed</span>
+                      {help_pill}
                     </div>
                   </div>
                   <div class="row" style="margin-top:8px;flex-wrap:wrap;">
@@ -460,6 +657,12 @@ def register_task_routes(
                     </button>
                   </div>
                   <div class="row" style="margin-top:4px;flex-wrap:wrap;">
+                    <form method="post" action="{url_for('admin_remind_person', person_id=pid)}" style="margin:0;">
+                      {password_field()}
+                      <button type="submit" class="secondary" style="font-size:13px;padding:8px 10px;">
+                        Send Reminder Mail
+                      </button>
+                    </form>
                     <form method="post" action="{url_for('admin_resend_key', person_id=pid)}" style="margin:0;">
                       {password_field()}
                       <button type="submit" class="secondary" style="font-size:13px;padding:8px 10px;">
@@ -481,15 +684,24 @@ def register_task_routes(
         filtered = active_tasks
         if filter_person:
             filtered = [t for t in filtered if t.get("Person ID") == filter_person]
-        if filter_status:
+        if filter_status == "__help__":
+            filtered = [
+                t for t in filtered
+                if t.get("Help Requested", "").lower() == "yes"
+            ]
+        elif filter_status:
             filtered = [
                 t for t in filtered
                 if t.get("Task Status", "").lower() == filter_status.lower()
             ]
-        # Show most recently updated first
+
+        # Sort: Needs Help first, then most recently updated
         filtered = sorted(
             filtered,
-            key=lambda x: x.get("Last Updated") or x.get("Created At") or "",
+            key=lambda x: (
+                1 if x.get("Help Requested", "").lower() == "yes" else 0,
+                x.get("Last Updated") or x.get("Created At") or "",
+            ),
             reverse=True,
         )
 
@@ -498,10 +710,14 @@ def register_task_routes(
             f"{escape(p['Name'])} ({escape(p['Email'])})</option>"
             for p in active_people
         )
-        status_options = "<option value=''>All statuses</option>" + "".join(
-            f"<option value='{escape(s)}' {'selected' if s.lower() == filter_status.lower() else ''}>"
-            f"{escape(s)}</option>"
-            for s in TASK_STATUSES
+        status_options = (
+            "<option value=''>All statuses</option>"
+            f"<option value='__help__' {'selected' if filter_status == '__help__' else ''}>Needs Help / Blocked</option>"
+            + "".join(
+                f"<option value='{escape(s)}' {'selected' if s.lower() == filter_status.lower() else ''}>"
+                f"{escape(s)}</option>"
+                for s in TASK_STATUSES
+            )
         )
 
         submissions_html = ""
@@ -514,9 +730,14 @@ def register_task_routes(
                     if t.get("Mail Sent", "").upper().startswith("SENT")
                     else "<span class='tag'>Not Mailed</span>"
                 )
+                needs_help = t.get("Help Requested", "").lower() == "yes"
+                help_badge = (
+                    "<span class='tag fail'>Needs Help</span>" if needs_help else ""
+                )
                 notes_preview = escape(t.get("Call Notes & Follow-ups") or "—").replace("\n", "<br>")
+                thread_html = _render_thread_html(t.get("Communication / Blockers") or "")
                 submissions_html += f"""
-                <details class="card" style="margin-bottom:8px;">
+                <details class="card" style="margin-bottom:8px;" {'open' if needs_help else ''}>
                   <summary>
                     <div>
                       <strong>{escape(t['Company Name'])}</strong>
@@ -527,10 +748,12 @@ def register_task_routes(
                         {_status_badge(t.get('Task Status'))}
                         <span class="tag">{escape(t.get('Call Status') or 'Not Called')}</span>
                         {mail_badge}
+                        {help_badge}
                       </div>
                     </div>
                   </summary>
                   <div style="font-size:14px;">
+                    <p style="margin:6px 0;"><strong>Scope:</strong> {escape(t.get('Task Scope') or TASK_SCOPES[0])}</p>
                     <p style="margin:6px 0;"><strong>Source:</strong> {escape(t.get('Source Sheet') or 'Custom')}</p>
                     <p style="margin:6px 0;"><strong>HR Contact Name:</strong> {escape(t.get('HR Contact Name') or '—')}</p>
                     <p style="margin:6px 0;"><strong>HR Phone:</strong> {escape(t.get('HR Phone') or '—')}</p>
@@ -543,7 +766,30 @@ def register_task_routes(
                       {(' | CC: ' + escape(t['Mail CC'])) if t.get('Mail CC') else ''}
                       {(' | BCC: ' + escape(t['Mail BCC'])) if t.get('Mail BCC') else ''}
                     </p>
-                    <p class="muted" style="margin:6px 0;">Last updated: {escape(t.get('Last Updated') or t.get('Created At') or '—')}</p>
+
+                    <div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--line);">
+                      <strong>Communication / Blockers:</strong>
+                      <div style="margin-top:6px;">{thread_html}</div>
+                      <form method="post" action="{url_for('admin_reply_task', task_id=t['Task ID'])}" style="margin-top:6px;">
+                        <label>Reply to {escape(t['Person Name'])}</label>
+                        <textarea name="reply_text" rows="2"
+                          placeholder="Share guidance, alternate HR details, or next steps..." required></textarea>
+                        <label style="display:flex;align-items:center;margin-top:6px;color:var(--fg);">
+                          <input type="checkbox" name="resolve_help" value="1" checked>
+                          Mark help request as resolved
+                        </label>
+                        <label style="display:flex;align-items:center;margin-top:4px;color:var(--fg);">
+                          <input type="checkbox" name="email_reply" value="1" checked>
+                          Email this reply to {escape(t['Person Email'])}
+                        </label>
+                        {password_field()}
+                        <button type="submit" class="secondary" style="font-size:13px;padding:8px 10px;">
+                          Post Reply
+                        </button>
+                      </form>
+                    </div>
+
+                    <p class="muted" style="margin:8px 0 4px;">Last updated: {escape(t.get('Last Updated') or t.get('Created At') or '—')}</p>
                     <form method="post" action="{url_for('admin_delete_task', task_id=t['Task ID'])}"
                           onsubmit="return confirm('Remove task for {escape(t['Company Name'])}?');">
                       <button type="submit" class="danger" style="font-size:13px;padding:8px 10px;">
@@ -553,6 +799,12 @@ def register_task_routes(
                   </div>
                 </details>
                 """
+
+        help_summary_badge = (
+            f"<span class='tag fail'>Needs Help: {help_tasks}</span>"
+            if help_tasks > 0
+            else "<span class='tag'>Needs Help: 0</span>"
+        )
 
         return page(
             f"""
@@ -569,6 +821,7 @@ def register_task_routes(
                 <span class="tag">Open: {pending_tasks}</span>
                 <span class="tag sent">Mailed: {mailed_tasks}</span>
                 <span class="tag sent">Completed: {completed_tasks}</span>
+                {help_summary_badge}
               </div>
               <a class="btn secondary" href="{url_for('mail_dashboard')}">
                 Back to Mail dashboard
@@ -584,12 +837,15 @@ def register_task_routes(
                 <label>Person Email Address</label>
                 <input type="text" name="email" placeholder="e.g. rohan@iitd.ac.in" required>
 
-                <label>Optional: Initial Custom Companies (one per line — you can also pick from sheets next)</label>
+                <label>Task Scope (for any initial companies below)</label>
+                <select name="task_scope">{_scope_options_html()}</select>
+
+                <label>Optional: Initial Custom Companies (one per line — or use <code>Company | HR Name | HR Phone | HR Email</code>)</label>
                 <textarea name="custom_companies" rows="3"
-                  placeholder="Optional: Company A&#10;Company B"></textarea>
+                  placeholder="Optional: Company A&#10;Company B | Priya Verma | +91 98XXXXXXXX | hr@companyb.com"></textarea>
 
                 <label>Optional: Instructions for these tasks</label>
-                <input type="text" name="instructions" placeholder="e.g. Find HR contact, call first, then send pitch email">
+                <input type="text" name="instructions" placeholder="e.g. Use SignalHire/Apollo to find HR, call first, then mail">
 
                 <label style="display:flex;align-items:center;margin-top:12px;color:var(--fg);">
                   <input type="checkbox" name="send_email" value="1" checked>
@@ -605,10 +861,27 @@ def register_task_routes(
             <div class="card">
               <h2>People &amp; Access Keys ({len(active_people)})</h2>
               {people_html}
+              {f'''
+              <details style="margin-top:10px;border-top:1px solid var(--line);padding-top:10px;">
+                <summary style="cursor:pointer;font-weight:600;font-size:14px;color:var(--accent);">
+                  Send Reminder Email to Everyone with Pending Tasks
+                </summary>
+                <form method="post" action="{url_for('admin_remind_all')}" style="margin-top:8px;">
+                  <label>Optional Note / Deadline (included in reminder mail)</label>
+                  <input type="text" name="custom_note"
+                         placeholder="e.g. Please update all company statuses by 8 PM today.">
+                  {password_field()}
+                  <button type="submit"
+                          onclick="return confirm('Send a reminder email to every active person who has pending tasks?');">
+                    Send Bulk Reminder Now
+                  </button>
+                </form>
+              </details>
+              ''' if active_people else ''}
             </div>
 
             <div class="card">
-              <h2>Review Task Submissions ({len(filtered)})</h2>
+              <h2>Review Task Submissions &amp; Messages ({len(filtered)})</h2>
               <form method="get" action="{url_for('admin_tasks_dashboard')}">
                 <div class="row">
                   <div>
@@ -640,6 +913,7 @@ def register_task_routes(
         name = L.clean(request.form.get("name"))
         raw_email = L.clean(request.form.get("email"))
         found_emails = L.emails_in(raw_email)
+        task_scope = L.clean(request.form.get("task_scope")) or TASK_SCOPES[0]
         custom_raw = request.form.get("custom_companies") or ""
         instructions = L.clean(request.form.get("instructions"))
         send_email = bool(request.form.get("send_email"))
@@ -659,7 +933,6 @@ def register_task_routes(
             ws_p, cols_p, people = _load_assignees(wb)
             ws_t, cols_t, _ = _load_assignments(wb)
 
-            # Check if an active person with this email already exists
             for p in _active_assignees(people):
                 if p["Email"].lower() == email_addr.lower():
                     return redirect(
@@ -681,29 +954,27 @@ def register_task_routes(
                 "Access Key": access_key,
                 "Status": "Active",
                 "Created At": now,
+                "Last Reminded At": "",
             }
             _write_row_dict(ws_p, cols_p, ws_p.max_row + 1, new_person)
 
-            # Optional initial custom companies
-            custom_companies = [
-                L.clean(line)
-                for line in custom_raw.splitlines()
-                if L.clean(line)
-            ]
-            for comp in custom_companies:
+            parsed_custom = _parse_custom_company_lines(custom_raw)
+            assigned_names = []
+            for item in parsed_custom:
                 task_row = {
                     "Task ID": _new_id("TSK"),
                     "Person ID": person_id,
                     "Person Name": name,
                     "Person Email": email_addr,
-                    "Company Name": comp,
+                    "Company Name": item["company"],
                     "Source Sheet": "Custom",
-                    "Initial HR Contacts": "",
+                    "Task Scope": task_scope,
+                    "Initial HR Contacts": item["summary"],
                     "Admin Instructions": instructions,
                     "Task Status": "Pending",
-                    "HR Contact Name": "",
-                    "HR Phone": "",
-                    "HR Email": "",
+                    "HR Contact Name": item["hr_name"],
+                    "HR Phone": item["hr_phone"],
+                    "HR Email": item["hr_email"],
                     "Call Status": "Not Called",
                     "Call Notes & Follow-ups": "",
                     "Mail Sent": "No",
@@ -712,16 +983,19 @@ def register_task_routes(
                     "Mail CC": "",
                     "Mail BCC": "",
                     "Brochure Attached": "",
+                    "Help Requested": "No",
+                    "Communication / Blockers": "",
                     "Created At": now,
                     "Last Updated": now,
                 }
                 _write_row_dict(ws_t, cols_t, ws_t.max_row + 1, task_row)
+                assigned_names.append(item["company"])
 
             wb.save()
 
             msg = f"Added {name} (Key: {access_key})."
-            if custom_companies:
-                msg += f" Assigned {len(custom_companies)} task(s)."
+            if assigned_names:
+                msg += f" Assigned {len(assigned_names)} task(s)."
 
             if send_email:
                 pw = resolve_pw(request.form)
@@ -738,8 +1012,9 @@ def register_task_routes(
                             password=pw,
                             person=new_person,
                             portal_url=portal_url,
-                            assigned_companies=custom_companies,
+                            assigned_companies=assigned_names,
                             instructions=instructions,
+                            task_scope=task_scope if assigned_names else "",
                         )
                         msg += f" Key emailed to {email_addr} ✓"
                     except Exception as mail_exc:
@@ -784,16 +1059,21 @@ def register_task_routes(
         if request.method == "POST":
             selected_keys = request.form.getlist("sheet_company")
             custom_raw = request.form.get("custom_companies") or ""
+            task_scope = L.clean(request.form.get("task_scope")) or TASK_SCOPES[0]
+            default_hr_name = L.clean(request.form.get("provided_hr_name"))
+            default_hr_phone = L.clean(request.form.get("provided_hr_phone"))
+            default_hr_email = L.clean(request.form.get("provided_hr_email"))
             instructions = L.clean(request.form.get("instructions"))
             send_email = bool(request.form.get("send_email"))
 
-            custom_names = [
-                L.clean(line)
-                for line in custom_raw.splitlines()
-                if L.clean(line)
-            ]
+            parsed_custom = _parse_custom_company_lines(
+                custom_raw,
+                default_hr_name=default_hr_name,
+                default_hr_phone=default_hr_phone,
+                default_hr_email=default_hr_email,
+            )
 
-            if not selected_keys and not custom_names:
+            if not selected_keys and not parsed_custom:
                 return page(
                     f"""
                     <div class="card">
@@ -817,10 +1097,14 @@ def register_task_routes(
                 comp_name = cdata["display"]
                 sheets_str = ", ".join(sorted(cdata["sheets"]))
                 init_info = _format_initial_contacts(hr_directory.get(k, []))
-                # Fall back to company emails if hr_directory missed any
                 merged_emails = L.unique_emails(
-                    L.emails_in(init_info["hr_email"]) + list(cdata.get("emails") or [])
+                    L.emails_in(init_info["hr_email"])
+                    + list(cdata.get("emails") or [])
+                    + L.emails_in(default_hr_email)
                 )
+                hr_name = init_info["hr_name"] or default_hr_name
+                hr_phone = init_info["hr_phone"] or default_hr_phone
+                summary_bits = [b for b in (hr_name, hr_phone, ", ".join(merged_emails)) if b]
                 task_row = {
                     "Task ID": _new_id("TSK"),
                     "Person ID": person["Person ID"],
@@ -828,11 +1112,12 @@ def register_task_routes(
                     "Person Email": person["Email"],
                     "Company Name": comp_name,
                     "Source Sheet": sheets_str,
-                    "Initial HR Contacts": init_info["summary"] or ", ".join(merged_emails),
+                    "Task Scope": task_scope,
+                    "Initial HR Contacts": init_info["summary"] or " | ".join(summary_bits),
                     "Admin Instructions": instructions,
                     "Task Status": "Pending",
-                    "HR Contact Name": init_info["hr_name"],
-                    "HR Phone": init_info["hr_phone"],
+                    "HR Contact Name": hr_name,
+                    "HR Phone": hr_phone,
                     "HR Email": ", ".join(merged_emails),
                     "Call Status": "Not Called",
                     "Call Notes & Follow-ups": "",
@@ -842,26 +1127,29 @@ def register_task_routes(
                     "Mail CC": "",
                     "Mail BCC": "",
                     "Brochure Attached": "",
+                    "Help Requested": "No",
+                    "Communication / Blockers": "",
                     "Created At": now,
                     "Last Updated": now,
                 }
                 _write_row_dict(ws_t, cols_t, ws_t.max_row + 1, task_row)
                 assigned_display.append(comp_name)
 
-            for comp_name in custom_names:
+            for item in parsed_custom:
                 task_row = {
                     "Task ID": _new_id("TSK"),
                     "Person ID": person["Person ID"],
                     "Person Name": person["Name"],
                     "Person Email": person["Email"],
-                    "Company Name": comp_name,
+                    "Company Name": item["company"],
                     "Source Sheet": "Custom",
-                    "Initial HR Contacts": "",
+                    "Task Scope": task_scope,
+                    "Initial HR Contacts": item["summary"],
                     "Admin Instructions": instructions,
                     "Task Status": "Pending",
-                    "HR Contact Name": "",
-                    "HR Phone": "",
-                    "HR Email": "",
+                    "HR Contact Name": item["hr_name"],
+                    "HR Phone": item["hr_phone"],
+                    "HR Email": item["hr_email"],
                     "Call Status": "Not Called",
                     "Call Notes & Follow-ups": "",
                     "Mail Sent": "No",
@@ -870,11 +1158,13 @@ def register_task_routes(
                     "Mail CC": "",
                     "Mail BCC": "",
                     "Brochure Attached": "",
+                    "Help Requested": "No",
+                    "Communication / Blockers": "",
                     "Created At": now,
                     "Last Updated": now,
                 }
                 _write_row_dict(ws_t, cols_t, ws_t.max_row + 1, task_row)
-                assigned_display.append(comp_name)
+                assigned_display.append(item["company"])
 
             wb.save()
 
@@ -897,6 +1187,7 @@ def register_task_routes(
                             portal_url=portal_url,
                             assigned_companies=assigned_display,
                             instructions=instructions,
+                            task_scope=task_scope,
                         )
                         msg += f" Notification emailed to {person['Email']} ✓"
                     except Exception as mail_exc:
@@ -904,7 +1195,7 @@ def register_task_routes(
 
             return redirect(url_for("admin_tasks_dashboard", msg=msg))
 
-        # GET: render company picker + custom company input
+        # GET: render company picker + custom company input + HR details provision
         sorted_companies = sorted(
             companies.items(),
             key=lambda kv: kv[1]["display"].lower(),
@@ -933,21 +1224,47 @@ def register_task_routes(
               </p>
 
               <form method="post">
+                <label>Task Scope (Control whether they find contacts or use HR details you share)</label>
+                <select name="task_scope">{_scope_options_html()}</select>
+
                 <label>Option A: Enter Custom / New Company Names (one per line)</label>
+                <p class="muted" style="margin:2px 0 4px;">
+                  You can enter just the company name, or include HR details per line as:
+                  <code>Company Name | HR Name | HR Phone | HR Email</code>
+                </p>
                 <textarea name="custom_companies" rows="4"
-                  placeholder="Type new company names not in the sheet, one per line..."></textarea>
+                  placeholder="Skyroot Aerospace&#10;Agnikul Cosmos | Priya Verma | +91 98XXXXXXXX | hr@agnikul.in"></textarea>
+
+                <div style="background:#f6f8fb;border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-top:10px;">
+                  <strong style="font-size:13px;">Optional: Share HR Details You Already Have</strong>
+                  <p class="muted" style="margin:2px 0 6px;">
+                    If you already have the HR name, phone, or email for a single company you're assigning, enter them here so the assignee can directly call &amp; mail.
+                  </p>
+                  <label style="margin-top:4px;">HR Name (optional)</label>
+                  <input type="text" name="provided_hr_name" placeholder="e.g. Priya Verma">
+                  <div class="row">
+                    <div>
+                      <label>HR Phone (optional)</label>
+                      <input type="text" name="provided_hr_phone" placeholder="+91 98XXXXXXXX">
+                    </div>
+                    <div>
+                      <label>HR Email (optional)</label>
+                      <input type="text" name="provided_hr_email" placeholder="hr@company.com">
+                    </div>
+                  </div>
+                </div>
 
                 <label>Option B: Pick Existing Companies from Sheets</label>
                 <input type="text" id="compFilter" placeholder="Filter companies by name..."
                        oninput="var q=this.value.toLowerCase();document.querySelectorAll('.comp-item').forEach(function(el){{el.style.display=el.dataset.name.indexOf(q)!==-1?'flex':'none';}});">
 
-                <div style="max-height:260px;overflow-y:auto;border:1px solid var(--line);border-radius:8px;padding:4px 8px;margin-top:6px;">
+                <div style="max-height:240px;overflow-y:auto;border:1px solid var(--line);border-radius:8px;padding:4px 8px;margin-top:6px;">
                   {company_items_html or "<p class='muted'>No companies found in sheets.</p>"}
                 </div>
 
                 <label>Instructions / Notes (optional)</label>
                 <input type="text" name="instructions"
-                       placeholder="e.g. Call HR first to confirm hiring, then send pitch email">
+                       placeholder="e.g. Find HR on SignalHire/Apollo, call first, then send pitch email">
 
                 <label style="display:flex;align-items:center;margin-top:12px;color:var(--fg);">
                   <input type="checkbox" name="send_email" value="1" checked>
@@ -965,6 +1282,213 @@ def register_task_routes(
             </div>
             """
         )
+
+    # -----------------------------------------------------------------
+    # ADMIN: SEND REMINDER (SINGLE PERSON & BULK)
+    # -----------------------------------------------------------------
+
+    @app.route("/admin/tasks/person/<person_id>/remind", methods=["POST"])
+    @mail_login_required
+    def admin_remind_person(person_id):
+        custom_note = L.clean(request.form.get("custom_note"))
+        try:
+            wb = get_wb()
+            ws_p, cols_p, people = _load_assignees(wb)
+            _, _, tasks = _load_assignments(wb)
+            person = _find_person_by_id(people, person_id)
+            if not person or person.get("Status", "").lower() != "active":
+                return redirect(
+                    url_for("admin_tasks_dashboard", msg="Person not found or deleted.")
+                )
+
+            pending = [
+                t
+                for t in _active_tasks(tasks)
+                if t.get("Person ID") == person_id
+                and t.get("Task Status", "").lower() != "completed"
+            ]
+            if not pending:
+                return redirect(
+                    url_for(
+                        "admin_tasks_dashboard",
+                        msg=f"{person['Name']} has no pending tasks to remind about.",
+                    )
+                )
+
+            pw = resolve_pw(request.form)
+            if not pw:
+                return redirect(
+                    url_for(
+                        "admin_tasks_dashboard",
+                        msg="IITD mailbox password is required to send reminder emails.",
+                    )
+                )
+
+            portal_url = url_for(
+                "task_portal_entry",
+                key=person["Access Key"],
+                _external=True,
+            )
+            _send_reminder_email(
+                password=pw,
+                person=person,
+                portal_url=portal_url,
+                pending_tasks=pending,
+                custom_note=custom_note,
+            )
+            _write_row_dict(ws_p, cols_p, person["_row"], {"Last Reminded At": _now_ist()})
+            wb.save()
+
+            return redirect(
+                url_for(
+                    "admin_tasks_dashboard",
+                    msg=f"Reminder sent to {person['Name']} ({len(pending)} pending task(s)) ✓",
+                )
+            )
+        except Exception as exc:
+            return redirect(
+                url_for("admin_tasks_dashboard", msg=f"Failed to send reminder: {exc}")
+            )
+
+    @app.route("/admin/tasks/remind-all", methods=["POST"])
+    @mail_login_required
+    def admin_remind_all():
+        custom_note = L.clean(request.form.get("custom_note"))
+        try:
+            wb = get_wb()
+            ws_p, cols_p, people = _load_assignees(wb)
+            _, _, tasks = _load_assignments(wb)
+            pw = resolve_pw(request.form)
+            if not pw:
+                return redirect(
+                    url_for(
+                        "admin_tasks_dashboard",
+                        msg="IITD mailbox password is required to send bulk reminders.",
+                    )
+                )
+
+            active_people = _active_assignees(people)
+            active_tasks = _active_tasks(tasks)
+            sent_count = 0
+            skipped_count = 0
+            failed_names = []
+            now = _now_ist()
+
+            for p in active_people:
+                pending = [
+                    t
+                    for t in active_tasks
+                    if t.get("Person ID") == p["Person ID"]
+                    and t.get("Task Status", "").lower() != "completed"
+                ]
+                if not pending:
+                    skipped_count += 1
+                    continue
+                portal_url = url_for(
+                    "task_portal_entry",
+                    key=p["Access Key"],
+                    _external=True,
+                )
+                try:
+                    _send_reminder_email(
+                        password=pw,
+                        person=p,
+                        portal_url=portal_url,
+                        pending_tasks=pending,
+                        custom_note=custom_note,
+                    )
+                    _write_row_dict(ws_p, cols_p, p["_row"], {"Last Reminded At": now})
+                    sent_count += 1
+                except Exception:
+                    failed_names.append(p["Name"])
+
+            wb.save()
+            msg = f"Sent reminders to {sent_count} person(s)."
+            if skipped_count:
+                msg += f" Skipped {skipped_count} with no pending tasks."
+            if failed_names:
+                msg += f" Failed for: {', '.join(failed_names)}."
+            return redirect(url_for("admin_tasks_dashboard", msg=msg))
+        except Exception as exc:
+            return redirect(
+                url_for("admin_tasks_dashboard", msg=f"Bulk reminder error: {exc}")
+            )
+
+    # -----------------------------------------------------------------
+    # ADMIN: REPLY TO ASSIGNEE DIFFICULTY / MESSAGE
+    # -----------------------------------------------------------------
+
+    @app.route("/admin/tasks/task/<task_id>/reply", methods=["POST"])
+    @mail_login_required
+    def admin_reply_task(task_id):
+        reply_text = (request.form.get("reply_text") or "").strip()
+        resolve_help = bool(request.form.get("resolve_help"))
+        email_reply = bool(request.form.get("email_reply"))
+
+        if not reply_text:
+            return redirect(
+                url_for("admin_tasks_dashboard", msg="Reply text cannot be empty.")
+            )
+
+        try:
+            wb = get_wb()
+            _, _, people = _load_assignees(wb)
+            ws_t, cols_t, tasks = _load_assignments(wb)
+
+            target_task = None
+            for t in tasks:
+                if t.get("Task ID") == task_id:
+                    target_task = t
+                    break
+
+            if not target_task:
+                return redirect(
+                    url_for("admin_tasks_dashboard", msg="Task not found.")
+                )
+
+            now = _now_ist()
+            existing_thread = target_task.get("Communication / Blockers") or ""
+            entry = f"[{now}] Admin: {reply_text}"
+            new_thread = f"{existing_thread}\n{entry}" if existing_thread else entry
+
+            updates = {
+                "Communication / Blockers": new_thread,
+                "Last Updated": now,
+            }
+            if resolve_help:
+                updates["Help Requested"] = "No"
+
+            _write_row_dict(ws_t, cols_t, target_task["_row"], updates)
+            wb.save()
+
+            msg = f"Reply posted on {target_task['Company Name']} ✓"
+
+            if email_reply:
+                person = _find_person_by_id(people, target_task.get("Person ID"))
+                pw = resolve_pw(request.form)
+                if person and pw:
+                    task_url = url_for(
+                        "task_portal_entry",
+                        key=person["Access Key"],
+                        _external=True,
+                    )
+                    try:
+                        _send_admin_reply_email(
+                            password=pw,
+                            person=person,
+                            task=target_task,
+                            reply_text=reply_text,
+                            task_url=task_url,
+                        )
+                        msg += f" & emailed to {person['Email']}."
+                    except Exception as mail_exc:
+                        msg += f" (Email failed: {mail_exc})"
+
+            return redirect(url_for("admin_tasks_dashboard", msg=msg))
+        except Exception as exc:
+            return redirect(
+                url_for("admin_tasks_dashboard", msg=f"Error posting reply: {exc}")
+            )
 
     # -----------------------------------------------------------------
     # ADMIN: RESEND KEY EMAIL
@@ -1089,7 +1613,6 @@ def register_task_routes(
     def task_portal_entry():
         error = None
 
-        # Support direct one-click link: /tasks?key=OCS-XXXX-XXXX
         raw_key = ""
         if request.method == "POST":
             raw_key = L.clean(request.form.get("access_key"))
@@ -1176,13 +1699,21 @@ def register_task_routes(
                     if t.get("Mail Sent", "").upper().startswith("SENT")
                     else "<span class='tag'>Not Mailed</span>"
                 )
+                help_badge = (
+                    "<span class='tag fail'>Help Requested</span>"
+                    if t.get("Help Requested", "").lower() == "yes"
+                    else ""
+                )
+                scope = t.get("Task Scope") or TASK_SCOPES[0]
                 cards_html += f"""
                 <div style="border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:10px;">
                   <strong>{escape(t['Company Name'])}</strong>
+                  <div class="muted" style="margin-top:2px;">{escape(scope)}</div>
                   <div style="margin-top:4px;">
                     {_status_badge(t.get('Task Status'))}
                     <span class="tag">{escape(t.get('Call Status') or 'Not Called')}</span>
                     {mail_badge}
+                    {help_badge}
                   </div>
                   <div class="muted" style="margin-top:6px;">
                     HR: {escape(t.get('HR Contact Name') or 'Not added')}
@@ -1220,7 +1751,7 @@ def register_task_routes(
         )
 
     # =================================================================
-    # ASSIGNEE PORTAL: SINGLE COMPANY TASK WORKSPACE (2-PART TEMPLATE)
+    # ASSIGNEE PORTAL: SINGLE COMPANY TASK WORKSPACE
     # =================================================================
 
     @app.route("/tasks/item/<task_id>", methods=["GET", "POST"])
@@ -1410,7 +1941,63 @@ def register_task_routes(
                     )
                 )
 
-        # GET: render the 2-part predefined pitching task page
+            # ----- PART 3: REPORT DIFFICULTY / MESSAGE ADMIN -----
+            if action == "send_message":
+                message_text = (request.form.get("help_message") or "").strip()
+                flag_help = bool(request.form.get("flag_help"))
+
+                if not message_text:
+                    return redirect(
+                        url_for(
+                            "task_item_view",
+                            task_id=task_id,
+                            msg="Please enter a message before sending.",
+                        )
+                    )
+
+                now = _now_ist()
+                existing_thread = task.get("Communication / Blockers") or ""
+                entry = f"[{now}] {person['Name']}: {message_text}"
+                new_thread = f"{existing_thread}\n{entry}" if existing_thread else entry
+
+                updates = {
+                    "Communication / Blockers": new_thread,
+                    "Last Updated": now,
+                }
+                if flag_help:
+                    updates["Help Requested"] = "Yes"
+
+                _write_row_dict(ws_t, cols_t, task["_row"], updates)
+                wb.save()
+
+                # Best-effort email alert to admin if server webmail password is available
+                pw = resolve_pw(request.form)
+                if pw:
+                    try:
+                        admin_url = url_for(
+                            "admin_tasks_dashboard",
+                            status="__help__",
+                            _external=True,
+                        )
+                        _send_help_alert_to_admin(
+                            password=pw,
+                            person=person,
+                            task=task,
+                            message_text=message_text,
+                            admin_url=admin_url,
+                        )
+                    except Exception:
+                        pass
+
+                return redirect(
+                    url_for(
+                        "task_item_view",
+                        task_id=task_id,
+                        msg="Your message has been sent to the admin ✓",
+                    )
+                )
+
+        # GET: render the 3-part task workspace
         call_options = "".join(
             f"<option value='{escape(opt)}' {'selected' if opt == (task.get('Call Status') or 'Not Called') else ''}>"
             f"{escape(opt)}</option>"
@@ -1439,8 +2026,15 @@ def register_task_routes(
             else "Attach brochure (file not found on server)"
         )
 
-        # Show password field only if server env/cache does not already have it
         pw_input_html = password_field("IITD mailbox password (if not pre-configured)")
+        scope = task.get("Task Scope") or TASK_SCOPES[0]
+        is_hr_provided = "provided" in scope.lower()
+        scope_guidance = (
+            "The admin has already shared the HR details below — go straight to calling/reaching out and mailing."
+            if is_hr_provided
+            else "Find the HR contact (e.g., via SignalHire, Apollo.io, or LinkedIn), call/reach out, and save the details below."
+        )
+        thread_html = _render_thread_html(task.get("Communication / Blockers") or "")
 
         return page(
             f"""
@@ -1450,9 +2044,11 @@ def register_task_routes(
                 {_status_badge(task.get('Task Status'))}
                 <span class="tag">{escape(task.get('Call Status') or 'Not Called')}</span>
                 <span class="tag">{escape(task.get('Source Sheet') or 'Custom')}</span>
+                {'<span class="tag fail">Help Requested</span>' if task.get('Help Requested', '').lower() == 'yes' else ''}
               </div>
-              {f"<p style='margin:6px 0;'><strong>Instructions:</strong> {escape(task['Admin Instructions'])}</p>" if task.get('Admin Instructions') else ""}
-              {f"<p class='muted' style='margin:6px 0;'><strong>Existing Sheet Contacts:</strong> {escape(task['Initial HR Contacts'])}</p>" if task.get('Initial HR Contacts') else ""}
+              <p style="margin:6px 0;font-size:14px;"><strong>Task Scope:</strong> {escape(scope)}</p>
+              {f"<p style='margin:6px 0;font-size:14px;'><strong>Instructions:</strong> {escape(task['Admin Instructions'])}</p>" if task.get('Admin Instructions') else ""}
+              {f"<div class='flash' style='margin:8px 0;'><strong>Shared / Existing HR Contacts:</strong> {escape(task['Initial HR Contacts'])}</div>" if task.get('Initial HR Contacts') else ""}
               <a class="btn secondary" href="{url_for('task_portal_home')}">
                 ← Back to My Tasks
               </a>
@@ -1461,7 +2057,7 @@ def register_task_routes(
             <div class="card">
               <h2>Part 1 — HR Contact, Calling &amp; Follow-up</h2>
               <p class="muted" style="margin-top:0;">
-                Find the HR contact, reach out by phone, and save the details below. You can re-open this task anytime to add follow-up updates.
+                {escape(scope_guidance)} You can re-open this task anytime to add follow-up updates.
               </p>
               <form method="post">
                 <input type="hidden" name="action" value="save_details">
@@ -1546,6 +2142,27 @@ def register_task_routes(
                         onclick="return confirm('Send the official OCS pitch email to the HR address(es) entered above?');">
                   Send Pitch Email to HR
                 </button>
+              </form>
+            </div>
+
+            <div class="card">
+              <h2>Part 3 — Facing a Difficulty? Message Admin</h2>
+              <p class="muted" style="margin-top:0;">
+                Unable to find a valid contact, stuck on a response, or need help finishing this task? Send a message here — the admin will see it and can reply right in this thread.
+              </p>
+              <div style="margin-bottom:10px;">
+                {thread_html}
+              </div>
+              <form method="post">
+                <input type="hidden" name="action" value="send_message">
+                <label>Your Message / Difficulty</label>
+                <textarea name="help_message" rows="2"
+                  placeholder="e.g. Could not find valid HR phone on SignalHire/Apollo, or HR asked for placement policy..." required></textarea>
+                <label style="display:flex;align-items:center;margin-top:8px;color:var(--fg);">
+                  <input type="checkbox" name="flag_help" value="1" checked>
+                  Flag this task as needing admin help / blocked
+                </label>
+                <button type="submit" class="secondary">Send Message to Admin</button>
               </form>
             </div>
             """,
