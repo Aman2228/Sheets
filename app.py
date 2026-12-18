@@ -41,6 +41,7 @@ from flask import (
 
 import ocs_logic as L
 from sheets_backend import load_workbook
+from tasks_module import TASKS_ENABLED, register_task_routes
 
 
 # =====================================================================
@@ -454,7 +455,8 @@ BASE = """
   input[type=text],
   input[type=password],
   input[type=number],
-  select{
+  select,
+  textarea{
     width:100%;
     padding:11px;
     border:1px solid var(--line);
@@ -833,6 +835,12 @@ def mail_login():
 @app.route("/")
 def dashboard():
 
+    tasks_portal_btn = (
+        f'<a class="btn secondary" href="{url_for("task_portal_entry")}">Assigned Tasks Portal</a>'
+        if TASKS_ENABLED
+        else ""
+    )
+
     return page(
         f"""
         <div class="card">
@@ -858,6 +866,7 @@ def dashboard():
              href="{url_for('mail_dashboard')}">
             Mail dashboard
           </a>
+          {tasks_portal_btn}
 
         </div>
         """
@@ -881,6 +890,12 @@ def mail_dashboard():
     else:
         password_status = "not entered"
 
+    admin_tasks_btn = (
+        f'<a class="btn" href="{url_for("admin_tasks_dashboard")}">Manage Tasks &amp; Assignees</a>'
+        if TASKS_ENABLED
+        else ""
+    )
+
     return page(
         f"""
         <div class="card">
@@ -896,6 +911,7 @@ def mail_dashboard():
              href="{url_for('single_view')}">
             Single company sender
           </a>
+          {admin_tasks_btn}
 
           <a class="btn secondary"
              href="{url_for('bounces_view')}">
@@ -5196,6 +5212,21 @@ def internal_server_error(error):
 
 
 # =====================================================================
+# TEMPORARY TASKS MODULE REGISTRATION
+# =====================================================================
+
+register_task_routes(
+    app,
+    page=page,
+    get_wb=get_wb,
+    mail_login_required=mail_login_required,
+    resolve_pw=resolve_pw,
+    password_field=password_field,
+    brochure_path=BROCHURE_PATH,
+)
+
+
+# =====================================================================
 # START SERVER
 # =====================================================================
 
@@ -5211,4 +5242,3 @@ if __name__ == "__main__":
         port=port,
         debug=False,
     )
-
