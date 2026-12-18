@@ -803,6 +803,11 @@ def register_task_routes(
                     else ""
                 )
                 notes_preview = escape(t.get("Call Notes & Follow-ups") or "—").replace("\n", "<br>")
+                cur_status = t.get("Task Status") or "Pending"
+                task_status_opts = "".join(
+                    f"<option value='{escape(s)}' {'selected' if s == cur_status else ''}>{escape(s)}</option>"
+                    for s in TASK_STATUSES
+                )
                 thread_html = _render_thread_html(t.get("Communication / Blockers") or "")
                 sheet_ref = t.get("Sheet Reference Contacts") or ""
 
@@ -859,6 +864,47 @@ def register_task_routes(
                         {(' | CC: ' + escape(t['Mail CC'])) if t.get('Mail CC') else ''}
                         {(' | BCC: ' + escape(t['Mail BCC'])) if t.get('Mail BCC') else ''}
                       </p>
+
+                      <details style="margin-top:10px;padding-top:8px;border-top:1px solid var(--line);">
+                        <summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--accent);">
+                          Edit / Add Task Details (Saves Silently — No Email Sent)
+                        </summary>
+                        <form method="post" action="{url_for('admin_edit_task', task_id=t['Task ID'])}" style="margin-top:6px;">
+                          <div class="row">
+                            <div>
+                              <label>Task Scope</label>
+                              <select name="task_scope">{_scope_options_html(t.get('Task Scope') or TASK_SCOPES[0])}</select>
+                            </div>
+                            <div>
+                              <label>Task Status</label>
+                              <select name="task_status">{task_status_opts}</select>
+                            </div>
+                          </div>
+                          <label>Admin Instructions</label>
+                          <input type="text" name="admin_instructions" value="{escape(t.get('Admin Instructions') or '')}"
+                                 placeholder="Add or update instructions for the assignee...">
+                          <label>HR Details Shared by Admin (summary shown at top of task)</label>
+                          <input type="text" name="initial_hr_contacts" value="{escape(t.get('Initial HR Contacts') or '')}"
+                                 placeholder="e.g. Priya Verma | +91 98XXXXXXXX | hr@company.com">
+                          <label>HR Contact Name</label>
+                          <input type="text" name="hr_name" value="{escape(t.get('HR Contact Name') or '')}">
+                          <div class="row">
+                            <div>
+                              <label>HR Phone</label>
+                              <input type="text" name="hr_phone" value="{escape(t.get('HR Phone') or '')}">
+                            </div>
+                            <div>
+                              <label>HR Email</label>
+                              <input type="text" name="hr_email" value="{escape(t.get('HR Email') or '')}">
+                            </div>
+                          </div>
+                          <label>Append Admin Note to Follow-ups (optional, auto-timestamped)</label>
+                          <textarea name="admin_note" rows="2" placeholder="Optional note to append without emailing..."></textarea>
+                          <button type="submit" class="secondary" style="font-size:13px;padding:8px 10px;">
+                            Save Changes (No Email)
+                          </button>
+                        </form>
+                      </details>
 
                       <div style="margin-top:10px;padding-top:8px;border-top:1px solid var(--line);">
                         <strong>Communication / Blockers:</strong>
@@ -1715,6 +1761,78 @@ def register_task_routes(
         except Exception as exc:
             return redirect(
                 url_for("admin_tasks_dashboard", msg=f"Error deleting person: {exc}")
+            )
+
+    # -----------------------------------------------------------------
+    # ADMIN: EDIT / ADD DETAILS TO AN EXISTING TASK (NO EMAIL)
+    # -----------------------------------------------------------------
+
+    @app.route("/admin/tasks/task/<task_id>/edit", methods=["POST"])
+    @mail_login_required
+    def admin_edit_task(task_id):
+        try:
+            wb = get_wb()
+            ws_t, cols_t, tasks = _load_assignments(wb)
+
+            target_task = None
+            for t in tasks:
+                if t.get("Task ID") == task_id:
+                    target_task = t
+                    break
+
+            if not target_task:
+                return redirect(
+                    url_for("admin_tasks_dashboard", msg="Task not found.")
+                )
+
+            now = _now_ist()
+            task_scope = L.clean(request.form.get("task_scope")) or target_task.get("Task Scope") or TASK_SCOPES[0]
+            task_status = L.clean(request.form.get("task_status")) or target_task.get("Task Status") or "Pending"
+            admin_instructions = L.clean(request.form.get("admin_instructions"))
+            initial_hr_contacts = L.clean(request.form.get("initial_hr_contacts"))
+            hr_name = L.clean(request.form.get("hr_name"))
+            hr_phone = L.clean(request.form.get("hr_phone"))
+            hr_email = L.clean(request.form.get("hr_email"))
+            admin_note = (request.form.get("admin_note") or "").strip()
+
+            # If admin entered HR fields but left summary blank, auto-build a clean summary
+            if not initial_hr_contacts and (hr_name or hr_phone or hr_email):
+                bits = [b for b in (hr_name, hr_phone, hr_email) if b]
+                initial_hr_contacts = " | ".join(bits)
+
+            existing_notes = target_task.get("Call Notes & Follow-ups") or ""
+            if admin_note:
+                entry = f"[{now}] [Admin] {admin_note}"
+                combined_notes = f"{existing_notes}\n{entry}" if existing_notes else entry
+            else:
+                combined_notes = existing_notes
+
+            _write_row_dict(
+                ws_t,
+                cols_t,
+                target_task["_row"],
+                {
+                    "Task Scope": task_scope,
+                    "Task Status": task_status,
+                    "Admin Instructions": admin_instructions,
+                    "Initial HR Contacts": initial_hr_contacts,
+                    "HR Contact Name": hr_name,
+                    "HR Phone": hr_phone,
+                    "HR Email": hr_email,
+                    "Call Notes & Follow-ups": combined_notes,
+                    "Last Updated": now,
+                },
+            )
+            wb.save()
+            return redirect(
+                url_for(
+                    "admin_tasks_dashboard",
+                    msg=f"Updated details for {target_task['Company Name']} (no email sent) ✓",
+                )
+            )
+        except Exception as exc:
+            return redirect(
+                url_for("admin_tasks_dashboard", msg=f"Error updating task: {exc}")
             )
 
     # -----------------------------------------------------------------
