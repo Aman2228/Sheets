@@ -349,7 +349,7 @@ def _send_key_email(
     lines = [
         f"Hi {name},",
         "",
-        "You have been assigned company pitching task(s) on the OCS Master portal.",
+        "I have assigned you the following company pitching task(s) on the portal.",
         "",
         f"Your Personal Key (opens all your tasks): {access_key}",
         f"All Tasks Portal Link: {portal_url}",
@@ -390,11 +390,11 @@ def _send_key_email(
         "You can re-open your task(s) anytime using either your Personal Key or the Task Key to add follow-up details or update status.",
         "",
         "Regards,",
-        f"{L.FROM_NAME}",
-        "Office of Career Services, IIT Delhi",
+        "Aman Prajapati",
+        "NTM, PG Mech",
     ])
 
-    subject = "OCS IIT Delhi — Your Assigned Pitching Tasks & Access Key"
+    subject = "Pitching Tasks & Access Key — Aman Prajapati (NTM, PG Mech)"
     body = "\n".join(lines)
 
     L.send_one_via_roundcube(
@@ -427,7 +427,7 @@ def _send_reminder_email(
     lines = [
         f"Hi {name},",
         "",
-        "This is a gentle reminder to complete your pending OCS IIT Delhi pitching task(s) and update their latest status on the portal.",
+        "Just a gentle reminder to complete your pending pitching task(s) and update their latest status on the portal.",
         "",
     ]
 
@@ -452,11 +452,11 @@ def _send_reminder_email(
         "If you are stuck or unable to find a contact for any company, please flag it using the 'Report Difficulty / Message Admin' box inside that task so we can help.",
         "",
         "Regards,",
-        f"{L.FROM_NAME}",
-        "Office of Career Services, IIT Delhi",
+        "Aman Prajapati",
+        "NTM, PG Mech",
     ])
 
-    subject = f"Reminder: Please Update Your OCS Pitching Tasks ({len(pending_tasks)} Pending)"
+    subject = f"Reminder: Pending Pitching Tasks ({len(pending_tasks)}) — Aman Prajapati (NTM, PG Mech)"
     body = "\n".join(lines)
 
     L.send_one_via_roundcube(
@@ -479,7 +479,7 @@ def _send_admin_reply_email(password, person, task, reply_text, task_url):
     lines = [
         f"Hi {name},",
         "",
-        f"Reply from Admin regarding your task for {task['Company Name']}:",
+        f"Here is an update regarding your task for {task['Company Name']}:",
         "",
         reply_text,
         "",
@@ -487,14 +487,14 @@ def _send_admin_reply_email(password, person, task, reply_text, task_url):
         f"Task Key: {tkey}",
         "",
         "Regards,",
-        f"{L.FROM_NAME}",
-        "Office of Career Services, IIT Delhi",
+        "Aman Prajapati",
+        "NTM, PG Mech",
     ]
     L.send_one_via_roundcube(
         password=password,
         recipients=[email_addr],
         company="",
-        subject=f"OCS Task Update — {task['Company Name']}",
+        subject=f"Task Update: {task['Company Name']} — Aman Prajapati (NTM, PG Mech)",
         body="\n".join(lines),
         brochure_path=None,
         cc_list=[],
@@ -505,7 +505,7 @@ def _send_admin_reply_email(password, person, task, reply_text, task_url):
 def _send_help_alert_to_admin(password, person, task, message_text, admin_url):
     """Best-effort email alert to admin (FROM_ADDR) when an assignee reports a difficulty."""
     lines = [
-        f"{person.get('Name')} ({person.get('Email')}) reported a difficulty / sent a message on the OCS Task Portal:",
+        f"{person.get('Name')} ({person.get('Email')}) reported a difficulty / sent a message on the Task Portal:",
         "",
         f"Company: {task['Company Name']}",
         f"Task Status: {task.get('Task Status') or 'Pending'} | Call Status: {task.get('Call Status') or 'Not Called'}",
@@ -519,7 +519,7 @@ def _send_help_alert_to_admin(password, person, task, message_text, admin_url):
         password=password,
         recipients=[L.FROM_ADDR],
         company="",
-        subject=f"[OCS Task Help] {person.get('Name')} — {task['Company Name']}",
+        subject=f"[Task Help] {person.get('Name')} — {task['Company Name']}",
         body="\n".join(lines),
         brochure_path=None,
         cc_list=[],
