@@ -1,0 +1,1553 @@
+"""
+tasks_module.py — Temporary modular task-assignment add-on for OCS Master.
+
+Features:
+- Admin panel (/admin/tasks), protected by APP_PASSWORD (mail_login_required):
+  - Add / delete people (one unique personal access key per person).
+  - Email each person their personal access key + direct portal link + assigned
+    tasks from the admin's IITD Roundcube account (no recruiter CC/BCC).
+  - Assign company pitching tasks from existing sheets (Design, Thermal,
+    Production, Industrial) and/or custom company names.
+  - Review all submissions in a dedicated Google Sheet tab without modifying
+    the existing pitching/call-log sheets.
+- Assignee portal (/tasks, /tasks/portal, /tasks/item/<task_id>):
+  - Public entry unlocked via personal access key (or one-click email link).
+  - Predefined two-part pitching workflow per company:
+      1) Find HR contacts, call/follow up, and submit/update status & notes
+         (re-openable anytime for follow-ups).
+      2) Send the standard OCS pitch email to the HR (after calling or
+         directly if no phone number is found), with the assignee's own email
+         automatically included in CC or BCC alongside standard OCS CC/BCC.
+
+Temporary toggle:
+- Set env var ENABLE_TASKS=0 to hide/disable all task routes without deleting
+  any files. To remove permanently later, delete tasks_module.py and the small
+  hook lines in app.py.
+"""
+
+import os
+import secrets
+from datetime import datetime, timedelta, timezone
+from html import escape
+from urllib.parse import quote
+
+from flask import request, redirect, url_for, session
+
+import ocs_logic as L
+
+
+# =====================================================================
+# CONFIG & CONSTANTS
+# =====================================================================
+
+TASKS_ENABLED = os.environ.get("ENABLE_TASKS", "1").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
+
+ASSIGNEES_SHEET = "Task Assignees"
+ASSIGNMENTS_SHEET = "Task Assignments"
+
+ASSIGNEE_HEADERS = [
+    "Person ID",
+    "Name",
+    "Email",
+    "Access Key",
+    "Status",
+    "Created At",
+]
+
+ASSIGNMENT_HEADERS = [
+    "Task ID",
+    "Person ID",
+    "Person Name",
+    "Person Email",
+    "Company Name",
+    "Source Sheet",
+    "Initial HR Contacts",
+    "Admin Instructions",
+    "Task Status",
+    "HR Contact Name",
+    "HR Phone",
+    "HR Email",
+    "Call Status",
+    "Call Notes & Follow-ups",
+    "Mail Sent",
+    "Mail Sent At",
+    "Mail Sent To",
+    "Mail CC",
+    "Mail BCC",
+    "Brochure Attached",
+    "Created At",
+    "Last Updated",
+]
+
+TASK_STATUSES = [
+    "Pending",
+    "In Progress",
+    "Completed",
+]
+
+CALL_STATUSES = [
+    "Not Called",
+    "Contact Not Found",
+    "Called - No Answer",
+    "Called - Callback Requested",
+    "Spoke to HR - Interested",
+    "Spoke to HR - Not Hiring",
+    "Skipped Call - Direct Email",
+]
+
+KEY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+# =====================================================================
+# HELPERS
+# =====================================================================
+
+def _now_ist():
+    return datetime.now(IST).strftime("%Y-%m-%d %H:%M")
+
+
+def _new_id(prefix):
+    return f"{prefix}-{secrets.token_hex(4).upper()}"
+
+
+def _new_access_key(existing_keys):
+    for _ in range(50):
+        part1 = "".join(secrets.choice(KEY_ALPHABET) for _ in range(4))
+        part2 = "".join(secrets.choice(KEY_ALPHABET) for _ in range(4))
+        key = f"OCS-{part1}-{part2}"
+        if key not in existing_keys:
+            return key
+    return f"OCS-{secrets.token_hex(4).upper()}"
+
+
+def _ensure_sheet(wb, sheet_name, headers):
+    """Get or create a worksheet and ensure all expected headers exist."""
+    ws = None
+    wanted = sheet_name.strip().lower()
+    for name in wb.sheetnames:
+        if str(name).strip().lower() == wanted:
+            ws = wb[name]
+            break
+
+    if ws is None:
+        ws = wb.create_sheet(sheet_name)
+
+    cols = {}
+    for h in headers:
+        found = None
+        for c in range(1, ws.max_column + 1):
+            val = L.clean(ws.cell(row=1, column=c).value)
+            if val.lower() == h.lower():
+                found = c
+                break
+        if found is None:
+            found = ws.max_column + 1 if ws.max_column >= 1 else 1
+            # Avoid overwriting col 1 if row 1 col 1 is empty on a brand-new sheet
+            if ws.max_row == 0 or (
+                ws.max_column == 1
+                and not L.clean(ws.cell(row=1, column=1).value)
+                and not cols
+            ):
+                found = 1
+            elif found <= max(cols.values(), default=0):
+                found = max(cols.values()) + 1
+            ws.cell(row=1, column=found).value = h
+        cols[h] = found
+
+    return ws, cols
+
+
+def _read_row_dict(ws, cols, row_idx):
+    data = {"_row": row_idx}
+    for h, col in cols.items():
+        data[h] = L.clean(ws.cell(row=row_idx, column=col).value)
+    return data
+
+
+def _write_row_dict(ws, cols, row_idx, values):
+    for h, val in values.items():
+        if h in cols:
+            ws.cell(row=row_idx, column=cols[h]).value = val
+
+
+def _load_assignees(wb):
+    ws, cols = _ensure_sheet(wb, ASSIGNEES_SHEET, ASSIGNEE_HEADERS)
+    people = []
+    for r in range(2, ws.max_row + 1):
+        rec = _read_row_dict(ws, cols, r)
+        if not rec["Person ID"] and not rec["Email"]:
+            continue
+        people.append(rec)
+    return ws, cols, people
+
+
+def _load_assignments(wb):
+    ws, cols = _ensure_sheet(wb, ASSIGNMENTS_SHEET, ASSIGNMENT_HEADERS)
+    tasks = []
+    for r in range(2, ws.max_row + 1):
+        rec = _read_row_dict(ws, cols, r)
+        if not rec["Task ID"] and not rec["Company Name"]:
+            continue
+        tasks.append(rec)
+    return ws, cols, tasks
+
+
+def _active_assignees(people):
+    return [p for p in people if p.get("Status", "").lower() == "active"]
+
+
+def _active_tasks(tasks):
+    return [t for t in tasks if t.get("Task Status", "").lower() != "deleted"]
+
+
+def _find_person_by_key(people, raw_key):
+    target = L.clean(raw_key).upper()
+    if not target:
+        return None
+    for p in _active_assignees(people):
+        if p.get("Access Key", "").strip().upper() == target:
+            return p
+    return None
+
+
+def _find_person_by_id(people, person_id):
+    for p in people:
+        if p.get("Person ID") == person_id:
+            return p
+    return None
+
+
+def _resolve_brochure_path(configured_path):
+    if configured_path and os.path.isfile(configured_path):
+        return configured_path
+    default_local = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "Mechanical Department Brochure.pdf",
+    )
+    if os.path.isfile(default_local):
+        return default_local
+    return None
+
+
+def _format_initial_contacts(contacts_list):
+    """Build a compact readable summary of existing sheet HR contacts."""
+    parts = []
+    names = []
+    phones = []
+    emails = []
+    for c in contacts_list or []:
+        n = L.clean(c.get("name"))
+        p = L.clean(c.get("phone"))
+        e = L.clean(c.get("email"))
+        bits = [b for b in (n, p, e) if b]
+        if bits:
+            parts.append(" | ".join(bits))
+        if n and n not in names:
+            names.append(n)
+        if p and p not in phones:
+            phones.append(p)
+        for em in L.emails_in(e):
+            if em.lower() not in {x.lower() for x in emails}:
+                emails.append(em)
+    return {
+        "summary": "; ".join(parts),
+        "hr_name": ", ".join(names),
+        "hr_phone": ", ".join(phones),
+        "hr_email": ", ".join(emails),
+    }
+
+
+def _send_key_email(
+    password,
+    person,
+    portal_url,
+    assigned_companies=None,
+    instructions="",
+):
+    """
+    Send the personal access key & assigned task details from the admin's
+    IITD Roundcube mailbox directly to the assignee (NO recruiter CC/BCC).
+    """
+    name = person.get("Name") or "Team Member"
+    email_addr = person.get("Email")
+    access_key = person.get("Access Key")
+
+    lines = [
+        f"Hi {name},",
+        "",
+        "You have been assigned company pitching task(s) on the OCS Master portal.",
+        "",
+        f"Your Personal Access Key: {access_key}",
+        f"Direct Portal Link: {portal_url}",
+        "",
+    ]
+
+    if assigned_companies:
+        lines.append("Assigned Companies:")
+        for idx, comp in enumerate(assigned_companies, 1):
+            lines.append(f"  {idx}. {comp}")
+        lines.append("")
+
+    if instructions:
+        lines.append(f"Instructions: {instructions}")
+        lines.append("")
+
+    lines.extend([
+        "What you need to do for each company:",
+        "1. Find the HR contact details, call/reach out to them, and submit the contact details, call status, and any follow-up updates in the portal.",
+        "2. Send the official OCS hiring invitation email directly from the task page once you have the HR email (either after calling, or directly if you cannot find a phone number). Make sure your own email is kept in CC or BCC as prompted.",
+        "",
+        "You can re-open your tasks anytime using the same personal key to add follow-up details or update status.",
+        "",
+        f"Regards,",
+        f"{L.FROM_NAME}",
+        "Office of Career Services, IIT Delhi",
+    ])
+
+    subject = "OCS IIT Delhi — Your Assigned Pitching Tasks & Access Key"
+    body = "\n".join(lines)
+
+    L.send_one_via_roundcube(
+        password=password,
+        recipients=[email_addr],
+        company="",
+        subject=subject,
+        body=body,
+        brochure_path=None,
+        cc_list=[],
+        bcc_list=[],
+    )
+
+
+def _status_badge(status):
+    s = (status or "").strip().lower()
+    if s in {"completed", "sent"}:
+        cls = "sent"
+    elif s in {"in progress"}:
+        cls = ""
+    else:
+        cls = ""
+    return f"<span class='tag {cls}'>{escape(status or 'Pending')}</span>"
+
+
+# =====================================================================
+# ROUTE REGISTRATION
+# =====================================================================
+
+def register_task_routes(
+    app,
+    *,
+    page,
+    get_wb,
+    mail_login_required,
+    resolve_pw,
+    password_field,
+    brochure_path,
+):
+    """Attach admin and assignee task routes to the Flask app."""
+
+    if not TASKS_ENABLED:
+        return
+
+    # -----------------------------------------------------------------
+    # INTERNAL HELPER: CURRENT ASSIGNEE FROM SESSION
+    # -----------------------------------------------------------------
+
+    def _get_session_assignee(wb):
+        key = session.get("task_access_key")
+        if not key:
+            return None
+        _, _, people = _load_assignees(wb)
+        person = _find_person_by_key(people, key)
+        if not person:
+            session.pop("task_access_key", None)
+            session.pop("task_person_id", None)
+            return None
+        return person
+
+    # =================================================================
+    # ADMIN: TASK MANAGER DASHBOARD (APP_PASSWORD PROTECTED)
+    # =================================================================
+
+    @app.route("/admin/tasks", methods=["GET"])
+    @mail_login_required
+    def admin_tasks_dashboard():
+        flash_msg = request.args.get("msg") or None
+        filter_person = (request.args.get("person") or "").strip()
+        filter_status = (request.args.get("status") or "").strip()
+
+        try:
+            wb = get_wb()
+            _, _, people = _load_assignees(wb)
+            _, _, all_tasks = _load_assignments(wb)
+            wb.save()
+        except Exception as exc:
+            return page(
+                f"""
+                <div class="card">
+                  <h2>Task Manager Error</h2>
+                  <div class="error-box">{escape(str(exc))}</div>
+                  <a class="btn secondary" href="{url_for('mail_dashboard')}">
+                    Back to Mail dashboard
+                  </a>
+                </div>
+                """
+            )
+
+        active_people = _active_assignees(people)
+        active_tasks = _active_tasks(all_tasks)
+
+        total_tasks = len(active_tasks)
+        completed_tasks = sum(
+            1 for t in active_tasks if t.get("Task Status", "").lower() == "completed"
+        )
+        mailed_tasks = sum(
+            1 for t in active_tasks if t.get("Mail Sent", "").upper().startswith("SENT")
+        )
+        pending_tasks = total_tasks - completed_tasks
+
+        # Build per-person task counts
+        counts = {}
+        for t in active_tasks:
+            pid = t.get("Person ID", "")
+            c = counts.setdefault(pid, {"total": 0, "done": 0, "mailed": 0})
+            c["total"] += 1
+            if t.get("Task Status", "").lower() == "completed":
+                c["done"] += 1
+            if t.get("Mail Sent", "").upper().startswith("SENT"):
+                c["mailed"] += 1
+
+        # Render active people cards
+        people_html = ""
+        if not active_people:
+            people_html = "<p class='muted'>No people added yet. Add someone above to generate their personal access key.</p>"
+        else:
+            for p in active_people:
+                pid = p["Person ID"]
+                st = counts.get(pid, {"total": 0, "done": 0, "mailed": 0})
+                portal_link = url_for(
+                    "task_portal_entry",
+                    key=p["Access Key"],
+                    _external=True,
+                )
+                people_html += f"""
+                <div style="border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:10px;">
+                  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
+                    <div>
+                      <strong>{escape(p['Name'])}</strong>
+                      <div class="muted">{escape(p['Email'])}</div>
+                      <div style="margin-top:4px;font-size:13px;">
+                        Key: <code>{escape(p['Access Key'])}</code>
+                        <span class="tag">{st['done']}/{st['total']} done</span>
+                        <span class="tag sent">{st['mailed']} mailed</span>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="row" style="margin-top:8px;flex-wrap:wrap;">
+                    <a class="btn" style="text-align:center;font-size:14px;padding:9px 10px;"
+                       href="{url_for('admin_assign_tasks_view', person_id=pid)}">
+                      Assign Tasks
+                    </a>
+                    <button type="button" class="secondary" style="font-size:14px;padding:9px 10px;"
+                            onclick="navigator.clipboard.writeText('{escape(portal_link)}');this.textContent='Link Copied ✓';setTimeout(()=>this.textContent='Copy Portal Link',1800);">
+                      Copy Portal Link
+                    </button>
+                  </div>
+                  <div class="row" style="margin-top:4px;flex-wrap:wrap;">
+                    <form method="post" action="{url_for('admin_resend_key', person_id=pid)}" style="margin:0;">
+                      {password_field()}
+                      <button type="submit" class="secondary" style="font-size:13px;padding:8px 10px;">
+                        Email Key &amp; Tasks
+                      </button>
+                    </form>
+                    <form method="post" action="{url_for('admin_delete_person', person_id=pid)}"
+                          onsubmit="return confirm('Delete {escape(p['Name'])}? Their access key will stop working immediately.');"
+                          style="margin:0;">
+                      <button type="submit" class="danger" style="font-size:13px;padding:8px 10px;">
+                        Delete Person
+                      </button>
+                    </form>
+                  </div>
+                </div>
+                """
+
+        # Filter tasks for review table
+        filtered = active_tasks
+        if filter_person:
+            filtered = [t for t in filtered if t.get("Person ID") == filter_person]
+        if filter_status:
+            filtered = [
+                t for t in filtered
+                if t.get("Task Status", "").lower() == filter_status.lower()
+            ]
+        # Show most recently updated first
+        filtered = sorted(
+            filtered,
+            key=lambda x: x.get("Last Updated") or x.get("Created At") or "",
+            reverse=True,
+        )
+
+        person_options = "<option value=''>All people</option>" + "".join(
+            f"<option value='{escape(p['Person ID'])}' {'selected' if p['Person ID'] == filter_person else ''}>"
+            f"{escape(p['Name'])} ({escape(p['Email'])})</option>"
+            for p in active_people
+        )
+        status_options = "<option value=''>All statuses</option>" + "".join(
+            f"<option value='{escape(s)}' {'selected' if s.lower() == filter_status.lower() else ''}>"
+            f"{escape(s)}</option>"
+            for s in TASK_STATUSES
+        )
+
+        submissions_html = ""
+        if not filtered:
+            submissions_html = "<p class='muted'>No assigned tasks match the current filter.</p>"
+        else:
+            for t in filtered:
+                mail_badge = (
+                    "<span class='tag sent'>Mailed ✓</span>"
+                    if t.get("Mail Sent", "").upper().startswith("SENT")
+                    else "<span class='tag'>Not Mailed</span>"
+                )
+                notes_preview = escape(t.get("Call Notes & Follow-ups") or "—").replace("\n", "<br>")
+                submissions_html += f"""
+                <details class="card" style="margin-bottom:8px;">
+                  <summary>
+                    <div>
+                      <strong>{escape(t['Company Name'])}</strong>
+                      <div class="muted">
+                        Assigned to: {escape(t['Person Name'])} ({escape(t['Person Email'])})
+                      </div>
+                      <div style="margin-top:4px;">
+                        {_status_badge(t.get('Task Status'))}
+                        <span class="tag">{escape(t.get('Call Status') or 'Not Called')}</span>
+                        {mail_badge}
+                      </div>
+                    </div>
+                  </summary>
+                  <div style="font-size:14px;">
+                    <p style="margin:6px 0;"><strong>Source:</strong> {escape(t.get('Source Sheet') or 'Custom')}</p>
+                    <p style="margin:6px 0;"><strong>HR Contact Name:</strong> {escape(t.get('HR Contact Name') or '—')}</p>
+                    <p style="margin:6px 0;"><strong>HR Phone:</strong> {escape(t.get('HR Phone') or '—')}</p>
+                    <p style="margin:6px 0;"><strong>HR Email:</strong> {escape(t.get('HR Email') or '—')}</p>
+                    <p style="margin:6px 0;"><strong>Notes &amp; Follow-ups:</strong><br>{notes_preview}</p>
+                    <p style="margin:6px 0;"><strong>Mail Details:</strong>
+                      {escape(t.get('Mail Sent') or 'Not Sent')}
+                      {(' at ' + escape(t['Mail Sent At'])) if t.get('Mail Sent At') else ''}
+                      {(' | To: ' + escape(t['Mail Sent To'])) if t.get('Mail Sent To') else ''}
+                      {(' | CC: ' + escape(t['Mail CC'])) if t.get('Mail CC') else ''}
+                      {(' | BCC: ' + escape(t['Mail BCC'])) if t.get('Mail BCC') else ''}
+                    </p>
+                    <p class="muted" style="margin:6px 0;">Last updated: {escape(t.get('Last Updated') or t.get('Created At') or '—')}</p>
+                    <form method="post" action="{url_for('admin_delete_task', task_id=t['Task ID'])}"
+                          onsubmit="return confirm('Remove task for {escape(t['Company Name'])}?');">
+                      <button type="submit" class="danger" style="font-size:13px;padding:8px 10px;">
+                        Remove Task
+                      </button>
+                    </form>
+                  </div>
+                </details>
+                """
+
+        return page(
+            f"""
+            <div class="card">
+              <h2>Task Manager (Admin Only)</h2>
+              <p class="muted" style="margin-top:0;">
+                Temporary pitching task module. Stored separately in the
+                <strong>{escape(ASSIGNEES_SHEET)}</strong> and
+                <strong>{escape(ASSIGNMENTS_SHEET)}</strong> Google Sheet tabs.
+              </p>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
+                <span class="tag">People: {len(active_people)}</span>
+                <span class="tag">Total Tasks: {total_tasks}</span>
+                <span class="tag">Open: {pending_tasks}</span>
+                <span class="tag sent">Mailed: {mailed_tasks}</span>
+                <span class="tag sent">Completed: {completed_tasks}</span>
+              </div>
+              <a class="btn secondary" href="{url_for('mail_dashboard')}">
+                Back to Mail dashboard
+              </a>
+            </div>
+
+            <div class="card">
+              <h2>Add Person &amp; Generate Personal Key</h2>
+              <form method="post" action="{url_for('admin_add_person')}">
+                <label>Person Name</label>
+                <input type="text" name="name" placeholder="e.g. Rohan Sharma" required>
+
+                <label>Person Email Address</label>
+                <input type="text" name="email" placeholder="e.g. rohan@iitd.ac.in" required>
+
+                <label>Optional: Initial Custom Companies (one per line — you can also pick from sheets next)</label>
+                <textarea name="custom_companies" rows="3"
+                  placeholder="Optional: Company A&#10;Company B"></textarea>
+
+                <label>Optional: Instructions for these tasks</label>
+                <input type="text" name="instructions" placeholder="e.g. Find HR contact, call first, then send pitch email">
+
+                <label style="display:flex;align-items:center;margin-top:12px;color:var(--fg);">
+                  <input type="checkbox" name="send_email" value="1" checked>
+                  Email their personal access key &amp; link now from my IITD mail
+                </label>
+
+                {password_field()}
+
+                <button type="submit">Add Person &amp; Generate Key</button>
+              </form>
+            </div>
+
+            <div class="card">
+              <h2>People &amp; Access Keys ({len(active_people)})</h2>
+              {people_html}
+            </div>
+
+            <div class="card">
+              <h2>Review Task Submissions ({len(filtered)})</h2>
+              <form method="get" action="{url_for('admin_tasks_dashboard')}">
+                <div class="row">
+                  <div>
+                    <label>Filter by Person</label>
+                    <select name="person">{person_options}</select>
+                  </div>
+                  <div>
+                    <label>Filter by Status</label>
+                    <select name="status">{status_options}</select>
+                  </div>
+                </div>
+                <button type="submit" class="secondary">Apply Filter</button>
+              </form>
+              <div style="margin-top:12px;">
+                {submissions_html}
+              </div>
+            </div>
+            """,
+            flash=flash_msg,
+        )
+
+    # -----------------------------------------------------------------
+    # ADMIN: ADD PERSON
+    # -----------------------------------------------------------------
+
+    @app.route("/admin/tasks/person/add", methods=["POST"])
+    @mail_login_required
+    def admin_add_person():
+        name = L.clean(request.form.get("name"))
+        raw_email = L.clean(request.form.get("email"))
+        found_emails = L.emails_in(raw_email)
+        custom_raw = request.form.get("custom_companies") or ""
+        instructions = L.clean(request.form.get("instructions"))
+        send_email = bool(request.form.get("send_email"))
+
+        if not name or not found_emails:
+            return redirect(
+                url_for(
+                    "admin_tasks_dashboard",
+                    msg="Please enter a valid name and email address.",
+                )
+            )
+
+        email_addr = found_emails[0]
+
+        try:
+            wb = get_wb()
+            ws_p, cols_p, people = _load_assignees(wb)
+            ws_t, cols_t, _ = _load_assignments(wb)
+
+            # Check if an active person with this email already exists
+            for p in _active_assignees(people):
+                if p["Email"].lower() == email_addr.lower():
+                    return redirect(
+                        url_for(
+                            "admin_tasks_dashboard",
+                            msg=f"{p['Name']} ({email_addr}) already has an active key: {p['Access Key']}.",
+                        )
+                    )
+
+            existing_keys = {p.get("Access Key", "").upper() for p in people}
+            person_id = _new_id("PER")
+            access_key = _new_access_key(existing_keys)
+            now = _now_ist()
+
+            new_person = {
+                "Person ID": person_id,
+                "Name": name,
+                "Email": email_addr,
+                "Access Key": access_key,
+                "Status": "Active",
+                "Created At": now,
+            }
+            _write_row_dict(ws_p, cols_p, ws_p.max_row + 1, new_person)
+
+            # Optional initial custom companies
+            custom_companies = [
+                L.clean(line)
+                for line in custom_raw.splitlines()
+                if L.clean(line)
+            ]
+            for comp in custom_companies:
+                task_row = {
+                    "Task ID": _new_id("TSK"),
+                    "Person ID": person_id,
+                    "Person Name": name,
+                    "Person Email": email_addr,
+                    "Company Name": comp,
+                    "Source Sheet": "Custom",
+                    "Initial HR Contacts": "",
+                    "Admin Instructions": instructions,
+                    "Task Status": "Pending",
+                    "HR Contact Name": "",
+                    "HR Phone": "",
+                    "HR Email": "",
+                    "Call Status": "Not Called",
+                    "Call Notes & Follow-ups": "",
+                    "Mail Sent": "No",
+                    "Mail Sent At": "",
+                    "Mail Sent To": "",
+                    "Mail CC": "",
+                    "Mail BCC": "",
+                    "Brochure Attached": "",
+                    "Created At": now,
+                    "Last Updated": now,
+                }
+                _write_row_dict(ws_t, cols_t, ws_t.max_row + 1, task_row)
+
+            wb.save()
+
+            msg = f"Added {name} (Key: {access_key})."
+            if custom_companies:
+                msg += f" Assigned {len(custom_companies)} task(s)."
+
+            if send_email:
+                pw = resolve_pw(request.form)
+                if not pw:
+                    msg += " Key email NOT sent (IITD mailbox password not set)."
+                else:
+                    portal_url = url_for(
+                        "task_portal_entry",
+                        key=access_key,
+                        _external=True,
+                    )
+                    try:
+                        _send_key_email(
+                            password=pw,
+                            person=new_person,
+                            portal_url=portal_url,
+                            assigned_companies=custom_companies,
+                            instructions=instructions,
+                        )
+                        msg += f" Key emailed to {email_addr} ✓"
+                    except Exception as mail_exc:
+                        msg += f" Saved, but key email failed: {mail_exc}"
+
+            return redirect(url_for("admin_tasks_dashboard", msg=msg))
+
+        except Exception as exc:
+            return redirect(
+                url_for("admin_tasks_dashboard", msg=f"Error adding person: {exc}")
+            )
+
+    # -----------------------------------------------------------------
+    # ADMIN: ASSIGN TASKS TO A PERSON
+    # -----------------------------------------------------------------
+
+    @app.route("/admin/tasks/assign/<person_id>", methods=["GET", "POST"])
+    @mail_login_required
+    def admin_assign_tasks_view(person_id):
+        try:
+            wb = get_wb()
+            _, _, people = _load_assignees(wb)
+            person = _find_person_by_id(people, person_id)
+            if not person or person.get("Status", "").lower() != "active":
+                return redirect(
+                    url_for("admin_tasks_dashboard", msg="Person not found or deleted.")
+                )
+
+            companies, _, resolver = L.build_company_data(wb)
+            hr_directory = L.build_hr_contact_directory(wb, companies, resolver)
+        except Exception as exc:
+            return page(
+                f"""
+                <div class="card">
+                  <h2>Error</h2>
+                  <div class="error-box">{escape(str(exc))}</div>
+                  <a class="btn secondary" href="{url_for('admin_tasks_dashboard')}">Back</a>
+                </div>
+                """
+            )
+
+        if request.method == "POST":
+            selected_keys = request.form.getlist("sheet_company")
+            custom_raw = request.form.get("custom_companies") or ""
+            instructions = L.clean(request.form.get("instructions"))
+            send_email = bool(request.form.get("send_email"))
+
+            custom_names = [
+                L.clean(line)
+                for line in custom_raw.splitlines()
+                if L.clean(line)
+            ]
+
+            if not selected_keys and not custom_names:
+                return page(
+                    f"""
+                    <div class="card">
+                      <h2>No companies selected</h2>
+                      <p>Pick at least one company from the sheet or enter a custom company name.</p>
+                      <a class="btn" href="{url_for('admin_assign_tasks_view', person_id=person_id)}">
+                        Back
+                      </a>
+                    </div>
+                    """
+                )
+
+            ws_t, cols_t, _ = _load_assignments(wb)
+            now = _now_ist()
+            assigned_display = []
+
+            for k in selected_keys:
+                cdata = companies.get(k)
+                if not cdata:
+                    continue
+                comp_name = cdata["display"]
+                sheets_str = ", ".join(sorted(cdata["sheets"]))
+                init_info = _format_initial_contacts(hr_directory.get(k, []))
+                # Fall back to company emails if hr_directory missed any
+                merged_emails = L.unique_emails(
+                    L.emails_in(init_info["hr_email"]) + list(cdata.get("emails") or [])
+                )
+                task_row = {
+                    "Task ID": _new_id("TSK"),
+                    "Person ID": person["Person ID"],
+                    "Person Name": person["Name"],
+                    "Person Email": person["Email"],
+                    "Company Name": comp_name,
+                    "Source Sheet": sheets_str,
+                    "Initial HR Contacts": init_info["summary"] or ", ".join(merged_emails),
+                    "Admin Instructions": instructions,
+                    "Task Status": "Pending",
+                    "HR Contact Name": init_info["hr_name"],
+                    "HR Phone": init_info["hr_phone"],
+                    "HR Email": ", ".join(merged_emails),
+                    "Call Status": "Not Called",
+                    "Call Notes & Follow-ups": "",
+                    "Mail Sent": "No",
+                    "Mail Sent At": "",
+                    "Mail Sent To": "",
+                    "Mail CC": "",
+                    "Mail BCC": "",
+                    "Brochure Attached": "",
+                    "Created At": now,
+                    "Last Updated": now,
+                }
+                _write_row_dict(ws_t, cols_t, ws_t.max_row + 1, task_row)
+                assigned_display.append(comp_name)
+
+            for comp_name in custom_names:
+                task_row = {
+                    "Task ID": _new_id("TSK"),
+                    "Person ID": person["Person ID"],
+                    "Person Name": person["Name"],
+                    "Person Email": person["Email"],
+                    "Company Name": comp_name,
+                    "Source Sheet": "Custom",
+                    "Initial HR Contacts": "",
+                    "Admin Instructions": instructions,
+                    "Task Status": "Pending",
+                    "HR Contact Name": "",
+                    "HR Phone": "",
+                    "HR Email": "",
+                    "Call Status": "Not Called",
+                    "Call Notes & Follow-ups": "",
+                    "Mail Sent": "No",
+                    "Mail Sent At": "",
+                    "Mail Sent To": "",
+                    "Mail CC": "",
+                    "Mail BCC": "",
+                    "Brochure Attached": "",
+                    "Created At": now,
+                    "Last Updated": now,
+                }
+                _write_row_dict(ws_t, cols_t, ws_t.max_row + 1, task_row)
+                assigned_display.append(comp_name)
+
+            wb.save()
+
+            msg = f"Assigned {len(assigned_display)} task(s) to {person['Name']}."
+
+            if send_email:
+                pw = resolve_pw(request.form)
+                if not pw:
+                    msg += " Email NOT sent (IITD mailbox password not set)."
+                else:
+                    portal_url = url_for(
+                        "task_portal_entry",
+                        key=person["Access Key"],
+                        _external=True,
+                    )
+                    try:
+                        _send_key_email(
+                            password=pw,
+                            person=person,
+                            portal_url=portal_url,
+                            assigned_companies=assigned_display,
+                            instructions=instructions,
+                        )
+                        msg += f" Notification emailed to {person['Email']} ✓"
+                    except Exception as mail_exc:
+                        msg += f" Tasks saved, but email failed: {mail_exc}"
+
+            return redirect(url_for("admin_tasks_dashboard", msg=msg))
+
+        # GET: render company picker + custom company input
+        sorted_companies = sorted(
+            companies.items(),
+            key=lambda kv: kv[1]["display"].lower(),
+        )
+        company_items_html = ""
+        for k, cdata in sorted_companies:
+            sheets_str = ", ".join(sorted(cdata["sheets"]))
+            email_count = len(cdata.get("emails") or [])
+            company_items_html += f"""
+            <label class="comp-item" data-name="{escape(cdata['display'].lower())}"
+                   style="display:flex;align-items:flex-start;gap:8px;padding:7px 4px;border-bottom:1px solid var(--line);margin:0;color:var(--fg);font-size:14px;">
+              <input type="checkbox" name="sheet_company" value="{escape(k)}" style="margin-top:3px;">
+              <span>
+                <strong>{escape(cdata['display'])}</strong>
+                <span class="muted">[{escape(sheets_str)} · {email_count} email(s)]</span>
+              </span>
+            </label>
+            """
+
+        return page(
+            f"""
+            <div class="card">
+              <h2>Assign Tasks to {escape(person['Name'])}</h2>
+              <p class="muted" style="margin-top:0;">
+                {escape(person['Email'])} · Key: <code>{escape(person['Access Key'])}</code>
+              </p>
+
+              <form method="post">
+                <label>Option A: Enter Custom / New Company Names (one per line)</label>
+                <textarea name="custom_companies" rows="4"
+                  placeholder="Type new company names not in the sheet, one per line..."></textarea>
+
+                <label>Option B: Pick Existing Companies from Sheets</label>
+                <input type="text" id="compFilter" placeholder="Filter companies by name..."
+                       oninput="var q=this.value.toLowerCase();document.querySelectorAll('.comp-item').forEach(function(el){{el.style.display=el.dataset.name.indexOf(q)!==-1?'flex':'none';}});">
+
+                <div style="max-height:260px;overflow-y:auto;border:1px solid var(--line);border-radius:8px;padding:4px 8px;margin-top:6px;">
+                  {company_items_html or "<p class='muted'>No companies found in sheets.</p>"}
+                </div>
+
+                <label>Instructions / Notes (optional)</label>
+                <input type="text" name="instructions"
+                       placeholder="e.g. Call HR first to confirm hiring, then send pitch email">
+
+                <label style="display:flex;align-items:center;margin-top:12px;color:var(--fg);">
+                  <input type="checkbox" name="send_email" value="1" checked>
+                  Send email to {escape(person['Email'])} with key &amp; assigned companies
+                </label>
+
+                {password_field()}
+
+                <button type="submit">Assign Selected Tasks</button>
+              </form>
+
+              <a class="btn secondary" href="{url_for('admin_tasks_dashboard')}">
+                Back to Task Manager
+              </a>
+            </div>
+            """
+        )
+
+    # -----------------------------------------------------------------
+    # ADMIN: RESEND KEY EMAIL
+    # -----------------------------------------------------------------
+
+    @app.route("/admin/tasks/person/<person_id>/resend-key", methods=["POST"])
+    @mail_login_required
+    def admin_resend_key(person_id):
+        try:
+            wb = get_wb()
+            _, _, people = _load_assignees(wb)
+            _, _, tasks = _load_assignments(wb)
+            person = _find_person_by_id(people, person_id)
+            if not person or person.get("Status", "").lower() != "active":
+                return redirect(
+                    url_for("admin_tasks_dashboard", msg="Person not found or deleted.")
+                )
+
+            pw = resolve_pw(request.form)
+            if not pw:
+                return redirect(
+                    url_for(
+                        "admin_tasks_dashboard",
+                        msg="IITD mailbox password is required to send the key email.",
+                    )
+                )
+
+            open_companies = [
+                t["Company Name"]
+                for t in _active_tasks(tasks)
+                if t.get("Person ID") == person_id
+                and t.get("Task Status", "").lower() != "completed"
+            ]
+            portal_url = url_for(
+                "task_portal_entry",
+                key=person["Access Key"],
+                _external=True,
+            )
+            _send_key_email(
+                password=pw,
+                person=person,
+                portal_url=portal_url,
+                assigned_companies=open_companies,
+            )
+            return redirect(
+                url_for(
+                    "admin_tasks_dashboard",
+                    msg=f"Key & task email sent to {person['Email']} ✓",
+                )
+            )
+        except Exception as exc:
+            return redirect(
+                url_for("admin_tasks_dashboard", msg=f"Failed to send email: {exc}")
+            )
+
+    # -----------------------------------------------------------------
+    # ADMIN: DELETE PERSON
+    # -----------------------------------------------------------------
+
+    @app.route("/admin/tasks/person/<person_id>/delete", methods=["POST"])
+    @mail_login_required
+    def admin_delete_person(person_id):
+        try:
+            wb = get_wb()
+            ws_p, cols_p, people = _load_assignees(wb)
+            person = _find_person_by_id(people, person_id)
+            if not person:
+                return redirect(
+                    url_for("admin_tasks_dashboard", msg="Person not found.")
+                )
+            _write_row_dict(ws_p, cols_p, person["_row"], {"Status": "Deleted"})
+            wb.save()
+            return redirect(
+                url_for(
+                    "admin_tasks_dashboard",
+                    msg=f"Deleted {person['Name']}. Their access key is now revoked.",
+                )
+            )
+        except Exception as exc:
+            return redirect(
+                url_for("admin_tasks_dashboard", msg=f"Error deleting person: {exc}")
+            )
+
+    # -----------------------------------------------------------------
+    # ADMIN: DELETE SINGLE TASK
+    # -----------------------------------------------------------------
+
+    @app.route("/admin/tasks/task/<task_id>/delete", methods=["POST"])
+    @mail_login_required
+    def admin_delete_task(task_id):
+        try:
+            wb = get_wb()
+            ws_t, cols_t, tasks = _load_assignments(wb)
+            for t in tasks:
+                if t.get("Task ID") == task_id:
+                    _write_row_dict(
+                        ws_t,
+                        cols_t,
+                        t["_row"],
+                        {"Task Status": "Deleted", "Last Updated": _now_ist()},
+                    )
+                    wb.save()
+                    return redirect(
+                        url_for(
+                            "admin_tasks_dashboard",
+                            msg=f"Removed task for {t['Company Name']}.",
+                        )
+                    )
+            return redirect(
+                url_for("admin_tasks_dashboard", msg="Task not found.")
+            )
+        except Exception as exc:
+            return redirect(
+                url_for("admin_tasks_dashboard", msg=f"Error removing task: {exc}")
+            )
+
+    # =================================================================
+    # ASSIGNEE PORTAL: ENTRY WITH PERSONAL KEY (PUBLIC)
+    # =================================================================
+
+    @app.route("/tasks", methods=["GET", "POST"])
+    def task_portal_entry():
+        error = None
+
+        # Support direct one-click link: /tasks?key=OCS-XXXX-XXXX
+        raw_key = ""
+        if request.method == "POST":
+            raw_key = L.clean(request.form.get("access_key"))
+        elif request.args.get("key"):
+            raw_key = L.clean(request.args.get("key"))
+
+        if raw_key:
+            try:
+                wb = get_wb()
+                _, _, people = _load_assignees(wb)
+                person = _find_person_by_key(people, raw_key)
+                if person:
+                    session["task_access_key"] = person["Access Key"]
+                    session["task_person_id"] = person["Person ID"]
+                    return redirect(url_for("task_portal_home"))
+                error = "Invalid or revoked access key. Please check the key sent to your email."
+            except Exception as exc:
+                error = f"Could not verify key: {exc}"
+        elif session.get("task_access_key") and not request.args.get("switch"):
+            return redirect(url_for("task_portal_home"))
+
+        return page(
+            """
+            <div class="card">
+              <h2>Assigned Tasks Portal</h2>
+              <p class="muted">
+                Enter the personal access key emailed to you to view and update your assigned company pitching tasks.
+              </p>
+              <form method="post">
+                <label>Personal Access Key</label>
+                <input type="text" name="access_key" placeholder="e.g. OCS-ABCD-1234"
+                       style="text-transform:uppercase;" autofocus required>
+                <button type="submit">Open My Tasks</button>
+              </form>
+              <a class="btn secondary" href="/">Back to home</a>
+            </div>
+            """,
+            flash=error,
+        )
+
+    @app.route("/tasks/logout", methods=["POST"])
+    def task_portal_logout():
+        session.pop("task_access_key", None)
+        session.pop("task_person_id", None)
+        return redirect(url_for("task_portal_entry"))
+
+    # =================================================================
+    # ASSIGNEE PORTAL: MY TASKS LIST
+    # =================================================================
+
+    @app.route("/tasks/portal", methods=["GET"])
+    def task_portal_home():
+        flash_msg = request.args.get("msg") or None
+        try:
+            wb = get_wb()
+            person = _get_session_assignee(wb)
+            if not person:
+                return redirect(url_for("task_portal_entry"))
+            _, _, all_tasks = _load_assignments(wb)
+        except Exception as exc:
+            return page(
+                f"""
+                <div class="card">
+                  <h2>Error loading tasks</h2>
+                  <div class="error-box">{escape(str(exc))}</div>
+                  <a class="btn secondary" href="{url_for('task_portal_entry')}">Back</a>
+                </div>
+                """
+            )
+
+        my_tasks = [
+            t
+            for t in _active_tasks(all_tasks)
+            if t.get("Person ID") == person["Person ID"]
+        ]
+
+        cards_html = ""
+        if not my_tasks:
+            cards_html = "<p class='muted'>No tasks assigned to you right now.</p>"
+        else:
+            for t in my_tasks:
+                mail_badge = (
+                    "<span class='tag sent'>Mailed ✓</span>"
+                    if t.get("Mail Sent", "").upper().startswith("SENT")
+                    else "<span class='tag'>Not Mailed</span>"
+                )
+                cards_html += f"""
+                <div style="border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:10px;">
+                  <strong>{escape(t['Company Name'])}</strong>
+                  <div style="margin-top:4px;">
+                    {_status_badge(t.get('Task Status'))}
+                    <span class="tag">{escape(t.get('Call Status') or 'Not Called')}</span>
+                    {mail_badge}
+                  </div>
+                  <div class="muted" style="margin-top:6px;">
+                    HR: {escape(t.get('HR Contact Name') or 'Not added')}
+                    {(' · ' + escape(t['HR Phone'])) if t.get('HR Phone') else ''}
+                    {(' · ' + escape(t['HR Email'])) if t.get('HR Email') else ''}
+                  </div>
+                  {f"<div class='muted' style='margin-top:4px;'>Note: {escape(t['Admin Instructions'])}</div>" if t.get('Admin Instructions') else ""}
+                  <a class="btn" style="text-align:center;font-size:14px;padding:10px;"
+                     href="{url_for('task_item_view', task_id=t['Task ID'])}">
+                    Open / Update Task
+                  </a>
+                </div>
+                """
+
+        return page(
+            f"""
+            <div class="card">
+              <h2>My Assigned Tasks</h2>
+              <p class="muted" style="margin-top:0;">
+                Signed in as <strong>{escape(person['Name'])}</strong> ({escape(person['Email'])})
+              </p>
+              <form method="post" action="{url_for('task_portal_logout')}">
+                <button type="submit" class="secondary" style="font-size:14px;padding:9px;">
+                  Lock / Switch Key
+                </button>
+              </form>
+            </div>
+
+            <div class="card">
+              <h2>Companies ({len(my_tasks)})</h2>
+              {cards_html}
+            </div>
+            """,
+            flash=flash_msg,
+        )
+
+    # =================================================================
+    # ASSIGNEE PORTAL: SINGLE COMPANY TASK WORKSPACE (2-PART TEMPLATE)
+    # =================================================================
+
+    @app.route("/tasks/item/<task_id>", methods=["GET", "POST"])
+    def task_item_view(task_id):
+        flash_msg = request.args.get("msg") or None
+
+        try:
+            wb = get_wb()
+            person = _get_session_assignee(wb)
+            if not person:
+                return redirect(url_for("task_portal_entry"))
+
+            ws_t, cols_t, all_tasks = _load_assignments(wb)
+            task = None
+            for t in _active_tasks(all_tasks):
+                if t.get("Task ID") == task_id and t.get("Person ID") == person["Person ID"]:
+                    task = t
+                    break
+        except Exception as exc:
+            return page(
+                f"""
+                <div class="card">
+                  <h2>Error</h2>
+                  <div class="error-box">{escape(str(exc))}</div>
+                  <a class="btn secondary" href="{url_for('task_portal_home')}">Back</a>
+                </div>
+                """
+            )
+
+        if not task:
+            return redirect(
+                url_for("task_portal_home", msg="Task not found or no longer active.")
+            )
+
+        if request.method == "POST":
+            action = (request.form.get("action") or "").strip()
+
+            # ----- PART 1: SAVE CONTACT / CALL / FOLLOW-UP DETAILS -----
+            if action == "save_details":
+                hr_name = L.clean(request.form.get("hr_name"))
+                hr_phone = L.clean(request.form.get("hr_phone"))
+                hr_email = L.clean(request.form.get("hr_email"))
+                call_status = L.clean(request.form.get("call_status")) or "Not Called"
+                task_status = L.clean(request.form.get("task_status")) or "In Progress"
+                base_notes = (request.form.get("call_notes") or "").strip()
+                new_followup = (request.form.get("new_followup") or "").strip()
+
+                now = _now_ist()
+                combined_notes = base_notes
+                if new_followup:
+                    entry = f"[{now}] {new_followup}"
+                    combined_notes = (
+                        f"{combined_notes}\n{entry}" if combined_notes else entry
+                    )
+
+                _write_row_dict(
+                    ws_t,
+                    cols_t,
+                    task["_row"],
+                    {
+                        "HR Contact Name": hr_name,
+                        "HR Phone": hr_phone,
+                        "HR Email": hr_email,
+                        "Call Status": call_status,
+                        "Task Status": task_status,
+                        "Call Notes & Follow-ups": combined_notes,
+                        "Last Updated": now,
+                    },
+                )
+                wb.save()
+                return redirect(
+                    url_for(
+                        "task_item_view",
+                        task_id=task_id,
+                        msg="Task details & follow-up saved ✓",
+                    )
+                )
+
+            # ----- PART 2: SEND PITCH EMAIL TO HR (WITH ASSIGNEE IN CC/BCC) -----
+            if action == "send_pitch":
+                to_raw = request.form.get("to_emails") or ""
+                recipients = L.unique_emails(L.emails_in(to_raw))
+
+                copy_raw = request.form.get("assignee_copy_email") or person["Email"]
+                copy_emails = L.unique_emails(L.emails_in(copy_raw))
+                copy_mode = (request.form.get("copy_mode") or "cc").strip().lower()
+                if copy_mode not in {"cc", "bcc"}:
+                    copy_mode = "cc"
+
+                if not recipients:
+                    return redirect(
+                        url_for(
+                            "task_item_view",
+                            task_id=task_id,
+                            msg="Please enter at least one valid HR email address in the To field.",
+                        )
+                    )
+
+                if not copy_emails:
+                    return redirect(
+                        url_for(
+                            "task_item_view",
+                            task_id=task_id,
+                            msg="Please enter your own valid email address to be included in CC or BCC.",
+                        )
+                    )
+
+                pw = resolve_pw(request.form)
+                if not pw:
+                    return redirect(
+                        url_for(
+                            "task_item_view",
+                            task_id=task_id,
+                            msg="IITD mailbox password is not configured on the server. Please ask the admin.",
+                        )
+                    )
+
+                cc_list = list(L.CC)
+                bcc_list = list(L.BCC)
+                if copy_mode == "cc":
+                    cc_list = L.unique_emails(cc_list + copy_emails)
+                else:
+                    bcc_list = L.unique_emails(bcc_list + copy_emails)
+
+                attach_brochure = bool(request.form.get("brochure"))
+                resolved_brochure = (
+                    _resolve_brochure_path(brochure_path) if attach_brochure else None
+                )
+
+                try:
+                    L.send_one_via_roundcube(
+                        password=pw,
+                        recipients=recipients,
+                        company=task["Company Name"],
+                        subject=L.SUBJECT,
+                        body=L.body_for(task["Company Name"]),
+                        brochure_path=resolved_brochure,
+                        cc_list=cc_list,
+                        bcc_list=bcc_list,
+                    )
+                except Exception as exc:
+                    return redirect(
+                        url_for(
+                            "task_item_view",
+                            task_id=task_id,
+                            msg=f"Failed to send pitch email: {exc}",
+                        )
+                    )
+
+                now = _now_ist()
+                merged_hr_emails = L.unique_emails(
+                    L.emails_in(task.get("HR Email")) + recipients
+                )
+                merged_sent_to = L.unique_emails(
+                    L.emails_in(task.get("Mail Sent To")) + recipients
+                )
+                next_task_status = task.get("Task Status") or "In Progress"
+                if next_task_status.lower() == "pending":
+                    next_task_status = "In Progress"
+
+                _write_row_dict(
+                    ws_t,
+                    cols_t,
+                    task["_row"],
+                    {
+                        "HR Email": ", ".join(merged_hr_emails),
+                        "Mail Sent": "SENT",
+                        "Mail Sent At": now,
+                        "Mail Sent To": ", ".join(merged_sent_to),
+                        "Mail CC": ", ".join(cc_list),
+                        "Mail BCC": ", ".join(bcc_list),
+                        "Brochure Attached": "Yes" if resolved_brochure else "No",
+                        "Task Status": next_task_status,
+                        "Last Updated": now,
+                    },
+                )
+                wb.save()
+
+                return redirect(
+                    url_for(
+                        "task_item_view",
+                        task_id=task_id,
+                        msg=(
+                            f"Pitch email sent to {', '.join(recipients)} "
+                            f"(with {', '.join(copy_emails)} in {copy_mode.upper()}) ✓"
+                        ),
+                    )
+                )
+
+        # GET: render the 2-part predefined pitching task page
+        call_options = "".join(
+            f"<option value='{escape(opt)}' {'selected' if opt == (task.get('Call Status') or 'Not Called') else ''}>"
+            f"{escape(opt)}</option>"
+            for opt in CALL_STATUSES
+        )
+        status_options = "".join(
+            f"<option value='{escape(opt)}' {'selected' if opt == (task.get('Task Status') or 'Pending') else ''}>"
+            f"{escape(opt)}</option>"
+            for opt in TASK_STATUSES
+        )
+
+        already_mailed_banner = ""
+        if task.get("Mail Sent", "").upper().startswith("SENT"):
+            already_mailed_banner = f"""
+            <div class="success-box">
+              <strong>Pitch email already sent</strong> on {escape(task.get('Mail Sent At') or '')}
+              to <code>{escape(task.get('Mail Sent To') or '')}</code>.
+              You can still send again below if you found a new HR email.
+            </div>
+            """
+
+        resolved_brochure = _resolve_brochure_path(brochure_path)
+        brochure_label = (
+            f"Attach brochure ({escape(os.path.basename(resolved_brochure))})"
+            if resolved_brochure
+            else "Attach brochure (file not found on server)"
+        )
+
+        # Show password field only if server env/cache does not already have it
+        pw_input_html = password_field("IITD mailbox password (if not pre-configured)")
+
+        return page(
+            f"""
+            <div class="card">
+              <h2>{escape(task['Company Name'])}</h2>
+              <div style="margin-bottom:8px;">
+                {_status_badge(task.get('Task Status'))}
+                <span class="tag">{escape(task.get('Call Status') or 'Not Called')}</span>
+                <span class="tag">{escape(task.get('Source Sheet') or 'Custom')}</span>
+              </div>
+              {f"<p style='margin:6px 0;'><strong>Instructions:</strong> {escape(task['Admin Instructions'])}</p>" if task.get('Admin Instructions') else ""}
+              {f"<p class='muted' style='margin:6px 0;'><strong>Existing Sheet Contacts:</strong> {escape(task['Initial HR Contacts'])}</p>" if task.get('Initial HR Contacts') else ""}
+              <a class="btn secondary" href="{url_for('task_portal_home')}">
+                ← Back to My Tasks
+              </a>
+            </div>
+
+            <div class="card">
+              <h2>Part 1 — HR Contact, Calling &amp; Follow-up</h2>
+              <p class="muted" style="margin-top:0;">
+                Find the HR contact, reach out by phone, and save the details below. You can re-open this task anytime to add follow-up updates.
+              </p>
+              <form method="post">
+                <input type="hidden" name="action" value="save_details">
+
+                <div class="row">
+                  <div>
+                    <label>Task Status</label>
+                    <select name="task_status">{status_options}</select>
+                  </div>
+                  <div>
+                    <label>Call Status</label>
+                    <select name="call_status">{call_options}</select>
+                  </div>
+                </div>
+
+                <label>HR Contact Name</label>
+                <input type="text" name="hr_name" value="{escape(task.get('HR Contact Name') or '')}"
+                       placeholder="e.g. Priya Verma">
+
+                <label>HR Phone Number(s)</label>
+                <input type="text" name="hr_phone" value="{escape(task.get('HR Phone') or '')}"
+                       placeholder="e.g. +91 98XXXXXXXX">
+
+                <label>HR Email Address(es) Found</label>
+                <input type="text" name="hr_email" value="{escape(task.get('HR Email') or '')}"
+                       placeholder="e.g. hr@company.com, careers@company.com">
+
+                <label>Add New Follow-up Update (auto-timestamped)</label>
+                <textarea name="new_followup" rows="2"
+                  placeholder="e.g. Called HR, asked to share brochure and follow up on Monday..."></textarea>
+
+                <label>Saved Notes &amp; Follow-up History</label>
+                <textarea name="call_notes" rows="4"
+                  placeholder="Previous call notes and follow-ups appear here...">{escape(task.get('Call Notes & Follow-ups') or '')}</textarea>
+
+                <button type="submit">Save / Submit Details</button>
+              </form>
+            </div>
+
+            <div class="card">
+              <h2>Part 2 — Send Pitch Email to HR</h2>
+              <p class="muted" style="margin-top:0;">
+                Send the official OCS IIT Delhi hiring invitation after speaking with HR — or directly if you couldn't find a phone number.
+              </p>
+              {already_mailed_banner}
+              <form method="post">
+                <input type="hidden" name="action" value="send_pitch">
+
+                <label>To (HR Email Address(es), comma-separated)</label>
+                <input type="text" name="to_emails"
+                       value="{escape(task.get('HR Email') or '')}"
+                       placeholder="hr@company.com" required>
+
+                <div class="row">
+                  <div>
+                    <label>Your Email (included in CC or BCC)</label>
+                    <input type="text" name="assignee_copy_email"
+                           value="{escape(person['Email'])}" required>
+                  </div>
+                  <div>
+                    <label>Include Your Email In</label>
+                    <select name="copy_mode">
+                      <option value="cc" selected>CC</option>
+                      <option value="bcc">BCC</option>
+                    </select>
+                  </div>
+                </div>
+
+                <p class="muted" style="margin:8px 0 4px;">
+                  <strong>Standard CC:</strong> {escape(', '.join(L.CC))}<br>
+                  <strong>Standard BCC:</strong> {escape(', '.join(L.BCC))}
+                </p>
+
+                <label style="display:flex;align-items:center;margin-top:10px;color:var(--fg);">
+                  <input type="checkbox" name="brochure" value="1" {'checked' if resolved_brochure else ''}>
+                  {brochure_label}
+                </label>
+
+                {pw_input_html}
+
+                <button type="submit"
+                        onclick="return confirm('Send the official OCS pitch email to the HR address(es) entered above?');">
+                  Send Pitch Email to HR
+                </button>
+              </form>
+            </div>
+            """,
+            flash=flash_msg,
+        )
