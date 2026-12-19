@@ -143,6 +143,32 @@ def _is_overdue(deadline, task_status):
     return len(d) >= 10 and d[:10] < _today_ist()
 
 
+def _apply_reminder_deadline(ws_t, cols_t, pending_tasks, reminder_deadline, overwrite=False):
+    """
+    If reminder_deadline is provided, set it on pending tasks that do not yet
+    have a deadline (or on all pending tasks if overwrite=True). Updates both
+    the in-memory task dicts (for the reminder email) and the worksheet.
+    Returns count of tasks whose deadline was updated.
+    """
+    d = L.clean(reminder_deadline)
+    if not d:
+        return 0
+    now = _now_ist()
+    updated = 0
+    for t in pending_tasks:
+        existing = L.clean(t.get("Deadline"))
+        if not existing or overwrite:
+            t["Deadline"] = d
+            _write_row_dict(
+                ws_t,
+                cols_t,
+                t["_row"],
+                {"Deadline": d, "Last Updated": now},
+            )
+            updated += 1
+    return updated
+
+
 def _deadline_badge(deadline, task_status=""):
     d = L.clean(deadline)
     if not d:
@@ -752,12 +778,6 @@ def register_task_routes(
                     </button>
                   </div>
                   <div class="row" style="margin-top:4px;flex-wrap:wrap;">
-                    <form method="post" action="{url_for('admin_remind_person', person_id=pid)}" style="margin:0;">
-                      {password_field()}
-                      <button type="submit" class="secondary" style="font-size:13px;padding:8px 10px;">
-                        Send Reminder Mail
-                      </button>
-                    </form>
                     <form method="post" action="{url_for('admin_resend_key', person_id=pid)}" style="margin:0;">
                       {password_field()}
                       <button type="submit" class="secondary" style="font-size:13px;padding:8px 10px;">
@@ -772,6 +792,25 @@ def register_task_routes(
                       </button>
                     </form>
                   </div>
+                  <details style="margin-top:8px;border-top:1px solid var(--line);padding-top:6px;">
+                    <summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--accent);">
+                      Send Reminder Mail (Optionally Set Deadline)
+                    </summary>
+                    <form method="post" action="{url_for('admin_remind_person', person_id=pid)}" style="margin-top:6px;">
+                      <label>Set Deadline for Pending Tasks Without One (optional)</label>
+                      <input type="date" name="reminder_deadline" style="{DATE_INPUT_STYLE}">
+                      <label style="display:flex;align-items:center;margin-top:6px;color:var(--fg);">
+                        <input type="checkbox" name="overwrite_deadline" value="1">
+                        Also overwrite existing deadlines on their pending tasks
+                      </label>
+                      <label>Optional Note</label>
+                      <input type="text" name="custom_note" placeholder="e.g. Please update all statuses by 8 PM">
+                      {password_field()}
+                      <button type="submit" class="secondary" style="font-size:13px;padding:8px 10px;">
+                        Send Reminder Mail
+                      </button>
+                    </form>
+                  </details>
                 </div>
                 """
 
@@ -1041,7 +1080,13 @@ def register_task_routes(
                   Send Reminder Email to Everyone with Pending Tasks
                 </summary>
                 <form method="post" action="{url_for('admin_remind_all')}" style="margin-top:8px;">
-                  <label>Optional Note / Deadline (included in reminder mail)</label>
+                  <label>Set Deadline for Pending Tasks Without One (optional)</label>
+                  <input type="date" name="reminder_deadline" style="{DATE_INPUT_STYLE}">
+                  <label style="display:flex;align-items:center;margin-top:6px;color:var(--fg);">
+                    <input type="checkbox" name="overwrite_deadline" value="1">
+                    Also overwrite existing deadlines on pending tasks
+                  </label>
+                  <label>Optional Note (included in reminder mail)</label>
                   <input type="text" name="custom_note"
                          placeholder="e.g. Please update all company statuses by 8 PM today.">
                   {password_field()}
@@ -1521,10 +1566,12 @@ def register_task_routes(
     @mail_login_required
     def admin_remind_person(person_id):
         custom_note = L.clean(request.form.get("custom_note"))
+        reminder_deadline = L.clean(request.form.get("reminder_deadline"))
+        overwrite_deadline = bool(request.form.get("overwrite_deadline"))
         try:
             wb = get_wb()
             ws_p, cols_p, people = _load_assignees(wb)
-            _, _, tasks = _load_assignments(wb)
+            ws_t, cols_t, tasks = _load_assignments(wb)
             person = _find_person_by_id(people, person_id)
             if not person or person.get("Status", "").lower() != "active":
                 return redirect(
@@ -1554,6 +1601,13 @@ def register_task_routes(
                     )
                 )
 
+            dl_updated = _apply_reminder_deadline(
+                ws_t,
+                cols_t,
+                pending,
+                reminder_deadline,
+                overwrite=overwrite_deadline,
+            )
             portal_url = url_for(
                 "task_portal_entry",
                 key=person["Access Key"],
@@ -1569,10 +1623,11 @@ def register_task_routes(
             _write_row_dict(ws_p, cols_p, person["_row"], {"Last Reminded At": _now_ist()})
             wb.save()
 
+            dl_msg = f", set deadline {reminder_deadline} on {dl_updated} task(s)" if dl_updated else ""
             return redirect(
                 url_for(
                     "admin_tasks_dashboard",
-                    msg=f"Reminder sent to {person['Name']} ({len(pending)} pending task(s)) ✓",
+                    msg=f"Reminder sent to {person['Name']} ({len(pending)} pending task(s){dl_msg}) ✓",
                 )
             )
         except Exception as exc:
@@ -1584,10 +1639,12 @@ def register_task_routes(
     @mail_login_required
     def admin_remind_all():
         custom_note = L.clean(request.form.get("custom_note"))
+        reminder_deadline = L.clean(request.form.get("reminder_deadline"))
+        overwrite_deadline = bool(request.form.get("overwrite_deadline"))
         try:
             wb = get_wb()
             ws_p, cols_p, people = _load_assignees(wb)
-            _, _, tasks = _load_assignments(wb)
+            ws_t, cols_t, tasks = _load_assignments(wb)
             pw = resolve_pw(request.form)
             if not pw:
                 return redirect(
@@ -1601,6 +1658,7 @@ def register_task_routes(
             active_tasks = _active_tasks(tasks)
             sent_count = 0
             skipped_count = 0
+            total_dl_updated = 0
             failed_names = []
             now = _now_ist()
 
@@ -1614,6 +1672,13 @@ def register_task_routes(
                 if not pending:
                     skipped_count += 1
                     continue
+                total_dl_updated += _apply_reminder_deadline(
+                    ws_t,
+                    cols_t,
+                    pending,
+                    reminder_deadline,
+                    overwrite=overwrite_deadline,
+                )
                 portal_url = url_for(
                     "task_portal_entry",
                     key=p["Access Key"],
@@ -1634,6 +1699,8 @@ def register_task_routes(
 
             wb.save()
             msg = f"Sent reminders to {sent_count} person(s)."
+            if total_dl_updated:
+                msg += f" Set deadline {reminder_deadline} on {total_dl_updated} task(s)."
             if skipped_count:
                 msg += f" Skipped {skipped_count} with no pending tasks."
             if failed_names:
