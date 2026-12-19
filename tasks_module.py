@@ -74,6 +74,7 @@ ASSIGNMENT_HEADERS = [
     "Sheet Reference Contacts",
     "Initial HR Contacts",
     "Admin Instructions",
+    "Deadline",
     "Task Status",
     "HR Contact Name",
     "HR Phone",
@@ -123,6 +124,32 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 def _now_ist():
     return datetime.now(IST).strftime("%Y-%m-%d %H:%M")
+
+
+def _today_ist():
+    return datetime.now(IST).strftime("%Y-%m-%d")
+
+
+DATE_INPUT_STYLE = (
+    "width:100%;padding:11px;border:1px solid var(--line);"
+    "border-radius:8px;font-size:16px;margin-top:4px;background:#fff;"
+)
+
+
+def _is_overdue(deadline, task_status):
+    d = L.clean(deadline)
+    if not d or (task_status or "").strip().lower() == "completed":
+        return False
+    return len(d) >= 10 and d[:10] < _today_ist()
+
+
+def _deadline_badge(deadline, task_status=""):
+    d = L.clean(deadline)
+    if not d:
+        return ""
+    if _is_overdue(d, task_status):
+        return f"<span class='tag fail'>Overdue: {escape(d)}</span>"
+    return f"<span class='tag'>Due: {escape(d)}</span>"
 
 
 def _new_id(prefix):
@@ -367,12 +394,14 @@ def _send_key_email(
                 comp = item.get("company", "")
                 tkey = item.get("task_key", "")
                 turl = item.get("task_url", "")
+                due = L.clean(item.get("deadline", ""))
+                due_part = f"  |  Due: {due}" if due else ""
                 if tkey:
-                    lines.append(f"  {idx}. {comp}  |  Task Key: {tkey}")
+                    lines.append(f"  {idx}. {comp}{due_part}  |  Task Key: {tkey}")
                     if turl:
                         lines.append(f"     Direct link: {turl}")
                 else:
-                    lines.append(f"  {idx}. {comp}")
+                    lines.append(f"  {idx}. {comp}{due_part}")
             else:
                 lines.append(f"  {idx}. {item}")
         lines.append("")
@@ -441,8 +470,12 @@ def _send_reminder_email(
         c_stat = t.get("Call Status") or "Not Called"
         m_stat = "Mailed" if t.get("Mail Sent", "").upper().startswith("SENT") else "Not Mailed"
         tkey = t.get("Task Key") or ""
+        due = L.clean(t.get("Deadline"))
+        due_part = ""
+        if due:
+            due_part = f" | OVERDUE ({due})" if _is_overdue(due, t_stat) else f" | Due: {due}"
         key_part = f" | Key: {tkey}" if tkey else ""
-        lines.append(f"  {idx}. {t['Company Name']} — [{t_stat} | {c_stat} | {m_stat}]{key_part}")
+        lines.append(f"  {idx}. {t['Company Name']} — [{t_stat} | {c_stat} | {m_stat}]{due_part}{key_part}")
 
     lines.extend([
         "",
@@ -822,6 +855,7 @@ def register_task_routes(
                       <div style="margin-top:4px;font-size:13px;">
                         {f"Task Key: <code>{escape(tkey)}</code> " if tkey else ""}
                         {_status_badge(t.get('Task Status'))}
+                        {_deadline_badge(t.get('Deadline'), t.get('Task Status'))}
                         <span class="tag">{escape(t.get('Call Status') or 'Not Called')}</span>
                         {mail_badge}
                         {help_badge}
@@ -851,6 +885,7 @@ def register_task_routes(
                     </summary>
                     <div style="font-size:14px;margin-top:8px;">
                       <p style="margin:6px 0;"><strong>Scope:</strong> {escape(t.get('Task Scope') or TASK_SCOPES[0])}</p>
+                      <p style="margin:6px 0;"><strong>Deadline:</strong> {escape(t.get('Deadline') or 'Not set')}</p>
                       <p style="margin:6px 0;"><strong>Source:</strong> {escape(t.get('Source Sheet') or 'Custom')}</p>
                       {f"<p class='muted' style='margin:6px 0;'><strong>Sheet Reference Contacts (unverified):</strong> {escape(sheet_ref)}</p>" if sheet_ref else ""}
                       <p style="margin:6px 0;"><strong>HR Contact Name:</strong> {escape(t.get('HR Contact Name') or '—')}</p>
@@ -880,6 +915,8 @@ def register_task_routes(
                               <select name="task_status">{task_status_opts}</select>
                             </div>
                           </div>
+                          <label>Deadline (optional)</label>
+                          <input type="date" name="deadline" value="{escape(t.get('Deadline') or '')}" style="{DATE_INPUT_STYLE}">
                           <label>Admin Instructions</label>
                           <input type="text" name="admin_instructions" value="{escape(t.get('Admin Instructions') or '')}"
                                  placeholder="Add or update instructions for the assignee...">
@@ -978,6 +1015,9 @@ def register_task_routes(
                 <textarea name="custom_companies" rows="3"
                   placeholder="Optional: Company A&#10;Company B | Priya Verma | +91 98XXXXXXXX | hr@companyb.com"></textarea>
 
+                <label>Optional: Deadline (for initial companies)</label>
+                <input type="date" name="deadline" style="{DATE_INPUT_STYLE}">
+
                 <label>Optional: Instructions for these tasks</label>
                 <input type="text" name="instructions" placeholder="e.g. Use SignalHire/Apollo to find HR, call first, then mail">
 
@@ -1049,6 +1089,7 @@ def register_task_routes(
         found_emails = L.emails_in(raw_email)
         task_scope = L.clean(request.form.get("task_scope")) or TASK_SCOPES[0]
         custom_raw = request.form.get("custom_companies") or ""
+        deadline = L.clean(request.form.get("deadline"))
         instructions = L.clean(request.form.get("instructions"))
         send_email = bool(request.form.get("send_email"))
 
@@ -1110,6 +1151,7 @@ def register_task_routes(
                     "Sheet Reference Contacts": "",
                     "Initial HR Contacts": item["summary"],
                     "Admin Instructions": instructions,
+                    "Deadline": deadline,
                     "Task Status": "Pending",
                     "HR Contact Name": item["hr_name"],
                     "HR Phone": item["hr_phone"],
@@ -1132,6 +1174,7 @@ def register_task_routes(
                     "company": item["company"],
                     "task_key": tkey,
                     "task_url": url_for("task_portal_entry", key=tkey, _external=True),
+                    "deadline": deadline,
                 })
 
             wb.save()
@@ -1207,6 +1250,7 @@ def register_task_routes(
             default_hr_phone = L.clean(request.form.get("provided_hr_phone"))
             default_hr_email = L.clean(request.form.get("provided_hr_email"))
             prefill_sheet_contacts = bool(request.form.get("prefill_sheet_contacts"))
+            deadline = L.clean(request.form.get("deadline"))
             instructions = L.clean(request.form.get("instructions"))
             send_email = bool(request.form.get("send_email"))
 
@@ -1277,6 +1321,7 @@ def register_task_routes(
                     "Sheet Reference Contacts": sheet_ref_summary,
                     "Initial HR Contacts": " | ".join(admin_shared_bits),
                     "Admin Instructions": instructions,
+                    "Deadline": deadline,
                     "Task Status": "Pending",
                     "HR Contact Name": hr_name,
                     "HR Phone": hr_phone,
@@ -1299,6 +1344,7 @@ def register_task_routes(
                     "company": comp_name,
                     "task_key": tkey,
                     "task_url": url_for("task_portal_entry", key=tkey, _external=True),
+                    "deadline": deadline,
                 })
 
             for item in parsed_custom:
@@ -1316,6 +1362,7 @@ def register_task_routes(
                     "Sheet Reference Contacts": "",
                     "Initial HR Contacts": item["summary"],
                     "Admin Instructions": instructions,
+                    "Deadline": deadline,
                     "Task Status": "Pending",
                     "HR Contact Name": item["hr_name"],
                     "HR Phone": item["hr_phone"],
@@ -1338,6 +1385,7 @@ def register_task_routes(
                     "company": item["company"],
                     "task_key": tkey,
                     "task_url": url_for("task_portal_entry", key=tkey, _external=True),
+                    "deadline": deadline,
                 })
 
             wb.save()
@@ -1440,6 +1488,9 @@ def register_task_routes(
                   <input type="checkbox" name="prefill_sheet_contacts" value="1">
                   Also pre-fill form fields with existing sheet contacts (unchecked = shown only as an unverified reference with a warning)
                 </label>
+
+                <label>Deadline (optional)</label>
+                <input type="date" name="deadline" style="{DATE_INPUT_STYLE}">
 
                 <label>Instructions / Notes (optional)</label>
                 <input type="text" name="instructions"
@@ -1711,6 +1762,7 @@ def register_task_routes(
                             if tkey
                             else ""
                         ),
+                        "deadline": t.get("Deadline") or "",
                     })
 
             portal_url = url_for(
@@ -1788,6 +1840,7 @@ def register_task_routes(
             now = _now_ist()
             task_scope = L.clean(request.form.get("task_scope")) or target_task.get("Task Scope") or TASK_SCOPES[0]
             task_status = L.clean(request.form.get("task_status")) or target_task.get("Task Status") or "Pending"
+            deadline = L.clean(request.form.get("deadline"))
             admin_instructions = L.clean(request.form.get("admin_instructions"))
             initial_hr_contacts = L.clean(request.form.get("initial_hr_contacts"))
             hr_name = L.clean(request.form.get("hr_name"))
@@ -1815,6 +1868,7 @@ def register_task_routes(
                     "Task Scope": task_scope,
                     "Task Status": task_status,
                     "Admin Instructions": admin_instructions,
+                    "Deadline": deadline,
                     "Initial HR Contacts": initial_hr_contacts,
                     "HR Contact Name": hr_name,
                     "HR Phone": hr_phone,
@@ -1996,6 +2050,7 @@ def register_task_routes(
                   </div>
                   <div style="margin-top:4px;">
                     {_status_badge(t.get('Task Status'))}
+                    {_deadline_badge(t.get('Deadline'), t.get('Task Status'))}
                     <span class="tag">{escape(t.get('Call Status') or 'Not Called')}</span>
                     {mail_badge}
                     {help_badge}
@@ -2365,6 +2420,7 @@ def register_task_routes(
               <h2>{escape(task['Company Name'])}</h2>
               <div style="margin-bottom:8px;">
                 {_status_badge(task.get('Task Status'))}
+                {_deadline_badge(task.get('Deadline'), task.get('Task Status'))}
                 <span class="tag">{escape(task.get('Call Status') or 'Not Called')}</span>
                 <span class="tag">{escape(task.get('Source Sheet') or 'Custom')}</span>
                 {'<span class="tag fail">Help Requested</span>' if task.get('Help Requested', '').lower() == 'yes' else ''}
