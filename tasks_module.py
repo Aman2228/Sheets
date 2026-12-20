@@ -33,9 +33,13 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from html import escape
 
-from flask import request, redirect, url_for, session
+import csv
+import io
+
+from flask import request, redirect, url_for, session, Response
 
 import ocs_logic as L
+from sheets_backend import load_workbook
 
 
 # =====================================================================
@@ -49,8 +53,31 @@ TASKS_ENABLED = os.environ.get("ENABLE_TASKS", "1").strip().lower() not in {
     "off",
 }
 
+TASKS_SPREADSHEET_KEY = (os.environ.get("TASKS_SPREADSHEET_KEY") or "").strip()
+
+TRACKER_SHEET = "Task Tracker"
 ASSIGNEES_SHEET = "Task Assignees"
 ASSIGNMENTS_SHEET = "Task Assignments"
+
+TRACKER_HEADERS = [
+    "Person Name",
+    "Person Email",
+    "Company Name",
+    "Source Sheet",
+    "Task Scope",
+    "Deadline",
+    "Status",
+    "Call Status",
+    "Mail Sent",
+    "Mail Sent At",
+    "HR Contact Name",
+    "HR Phone",
+    "HR Email",
+    "Help Needed",
+    "Notes & Follow-ups",
+    "Task Key",
+    "Last Updated",
+]
 
 ASSIGNEE_HEADERS = [
     "Person ID",
@@ -269,6 +296,76 @@ def _load_assignments(wb):
             continue
         tasks.append(rec)
     return ws, cols, tasks
+
+
+def _sync_tracker_sheet(wb):
+    """
+    Rebuild the clean, human-readable 'Task Tracker' tab from active tasks in
+    'Task Assignments' so the standalone Google Sheet always reflects live
+    assignments, deadlines, statuses, HR details, and mail status without
+    showing deleted rows.
+    """
+    _, _, all_tasks = _load_assignments(wb)
+    active = _active_tasks(all_tasks)
+
+    # Sort cleanly: Needs Help first, then Person Name, then Deadline, then Company
+    active = sorted(
+        active,
+        key=lambda t: (
+            0 if t.get("Help Requested", "").lower() == "yes" else 1,
+            (t.get("Person Name") or "").lower(),
+            t.get("Deadline") or "9999-99-99",
+            (t.get("Company Name") or "").lower(),
+        ),
+    )
+
+    ws, cols = _ensure_sheet(wb, TRACKER_SHEET, TRACKER_HEADERS)
+    prev_max_row = ws.max_row
+
+    # Write header row cleanly
+    for idx, h in enumerate(TRACKER_HEADERS, 1):
+        ws.cell(row=1, column=idx).value = h
+
+    # Write live active rows
+    for row_idx, t in enumerate(active, start=2):
+        due = L.clean(t.get("Deadline"))
+        status = t.get("Task Status") or "Pending"
+        if due and _is_overdue(due, status):
+            due_display = f"{due} (OVERDUE)"
+        else:
+            due_display = due
+
+        row_vals = [
+            t.get("Person Name") or "",
+            t.get("Person Email") or "",
+            t.get("Company Name") or "",
+            t.get("Source Sheet") or "Custom",
+            t.get("Task Scope") or TASK_SCOPES[0],
+            due_display,
+            status,
+            t.get("Call Status") or "Not Called",
+            t.get("Mail Sent") or "No",
+            t.get("Mail Sent At") or "",
+            t.get("HR Contact Name") or "",
+            t.get("HR Phone") or "",
+            t.get("HR Email") or "",
+            t.get("Help Requested") or "No",
+            t.get("Call Notes & Follow-ups") or "",
+            t.get("Task Key") or "",
+            t.get("Last Updated") or t.get("Created At") or "",
+        ]
+        for col_idx, val in enumerate(row_vals, 1):
+            ws.cell(row=row_idx, column=col_idx).value = val
+
+    # Clear any leftover trailing rows if tasks were deleted
+    last_written = len(active) + 1
+    if prev_max_row > last_written:
+        width = max(len(TRACKER_HEADERS), ws.max_column)
+        for r in range(last_written + 1, prev_max_row + 1):
+            for c in range(1, width + 1):
+                ws.cell(row=r, column=c).value = ""
+
+    return active
 
 
 def _active_assignees(people):
@@ -636,6 +733,29 @@ def register_task_routes(
     if not TASKS_ENABLED:
         return
 
+    def _get_tasks_wb():
+        """
+        Use the standalone TASKS_SPREADSHEET_KEY Google Sheet if configured;
+        otherwise fall back to the main app workbook.
+        """
+        key = (os.environ.get("TASKS_SPREADSHEET_KEY") or TASKS_SPREADSHEET_KEY).strip()
+        if key:
+            return load_workbook(key)
+        return get_wb()
+
+    def _save_tasks_wb(wb):
+        """Sync the clean live Task Tracker tab and save the tasks workbook."""
+        _sync_tracker_sheet(wb)
+        wb.save()
+
+    def _tasks_sheet_url():
+        key = (os.environ.get("TASKS_SPREADSHEET_KEY") or TASKS_SPREADSHEET_KEY).strip()
+        if not key:
+            key = (os.environ.get("SPREADSHEET_KEY") or "").strip()
+        if key:
+            return f"https://docs.google.com/spreadsheets/d/{key}/edit"
+        return ""
+
     # -----------------------------------------------------------------
     # INTERNAL HELPER: CURRENT ASSIGNEE CONTEXT FROM SESSION
     # Supports both Personal Key (all tasks) and Task Key (single task)
@@ -687,10 +807,10 @@ def register_task_routes(
         filter_status = (request.args.get("status") or "").strip()
 
         try:
-            wb = get_wb()
+            wb = _get_tasks_wb()
             _, _, people = _load_assignees(wb)
             _, _, all_tasks = _load_assignments(wb)
-            wb.save()
+            _save_tasks_wb(wb)
         except Exception as exc:
             return page(
                 f"""
@@ -1021,9 +1141,10 @@ def register_task_routes(
             <div class="card">
               <h2>Task Manager (Admin Only)</h2>
               <p class="muted" style="margin-top:0;">
-                Temporary pitching task module. Stored separately in the
-                <strong>{escape(ASSIGNEES_SHEET)}</strong> and
-                <strong>{escape(ASSIGNMENTS_SHEET)}</strong> Google Sheet tabs.
+                Live-updating tabs: <strong>{escape(TRACKER_SHEET)}</strong>,
+                <strong>{escape(ASSIGNMENTS_SHEET)}</strong>, and
+                <strong>{escape(ASSIGNEES_SHEET)}</strong>
+                {' (Standalone Google Sheet ✓)' if (os.environ.get('TASKS_SPREADSHEET_KEY') or TASKS_SPREADSHEET_KEY).strip() else ' (using main Google Sheet — set TASKS_SPREADSHEET_KEY for a standalone sheet)'}.
               </p>
               <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
                 <span class="tag">People: {len(active_people)}</span>
@@ -1032,6 +1153,12 @@ def register_task_routes(
                 <span class="tag sent">Mailed: {mailed_tasks}</span>
                 <span class="tag sent">Completed: {completed_tasks}</span>
                 {help_summary_badge}
+              </div>
+              <div class="row" style="margin-top:10px;flex-wrap:wrap;">
+                {f'<a class="btn" style="text-align:center;font-size:14px;padding:9px 10px;" href="{escape(_tasks_sheet_url())}" target="_blank" rel="noopener">Open Live Task Sheet</a>' if _tasks_sheet_url() else ''}
+                <a class="btn secondary" style="text-align:center;font-size:14px;padding:9px 10px;" href="{url_for('admin_export_tasks_csv')}">
+                  Download Excel / CSV
+                </a>
               </div>
               <a class="btn secondary" href="{url_for('mail_dashboard')}">
                 Back to Mail dashboard
@@ -1123,6 +1250,50 @@ def register_task_routes(
         )
 
     # -----------------------------------------------------------------
+    # ADMIN: EXPORT LIVE TASK TRACKER AS CSV (OPENS IN EXCEL)
+    # -----------------------------------------------------------------
+
+    @app.route("/admin/tasks/export.csv", methods=["GET"])
+    @mail_login_required
+    def admin_export_tasks_csv():
+        wb = _get_tasks_wb()
+        active = _sync_tracker_sheet(wb)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(TRACKER_HEADERS)
+        for t in active:
+            due = L.clean(t.get("Deadline"))
+            status = t.get("Task Status") or "Pending"
+            due_display = f"{due} (OVERDUE)" if (due and _is_overdue(due, status)) else due
+            writer.writerow([
+                t.get("Person Name") or "",
+                t.get("Person Email") or "",
+                t.get("Company Name") or "",
+                t.get("Source Sheet") or "Custom",
+                t.get("Task Scope") or TASK_SCOPES[0],
+                due_display,
+                status,
+                t.get("Call Status") or "Not Called",
+                t.get("Mail Sent") or "No",
+                t.get("Mail Sent At") or "",
+                t.get("HR Contact Name") or "",
+                t.get("HR Phone") or "",
+                t.get("HR Email") or "",
+                t.get("Help Requested") or "No",
+                t.get("Call Notes & Follow-ups") or "",
+                t.get("Task Key") or "",
+                t.get("Last Updated") or t.get("Created At") or "",
+            ])
+        csv_bytes = buf.getvalue().encode("utf-8-sig")
+        return Response(
+            csv_bytes,
+            mimetype="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": "attachment; filename=OCS_Task_Tracker.csv"
+            },
+        )
+
+    # -----------------------------------------------------------------
     # ADMIN: ADD PERSON
     # -----------------------------------------------------------------
 
@@ -1149,7 +1320,7 @@ def register_task_routes(
         email_addr = found_emails[0]
 
         try:
-            wb = get_wb()
+            wb = _get_tasks_wb()
             ws_p, cols_p, people = _load_assignees(wb)
             ws_t, cols_t, existing_tasks = _load_assignments(wb)
 
@@ -1222,7 +1393,7 @@ def register_task_routes(
                     "deadline": deadline,
                 })
 
-            wb.save()
+            _save_tasks_wb(wb)
 
             msg = f"Added {name} (Personal Key: {access_key})."
             if assigned_items:
@@ -1266,7 +1437,7 @@ def register_task_routes(
     @mail_login_required
     def admin_assign_tasks_view(person_id):
         try:
-            wb = get_wb()
+            wb = _get_tasks_wb()
             _, _, people = _load_assignees(wb)
             person = _find_person_by_id(people, person_id)
             if not person or person.get("Status", "").lower() != "active":
@@ -1274,8 +1445,9 @@ def register_task_routes(
                     url_for("admin_tasks_dashboard", msg="Person not found or deleted.")
                 )
 
-            companies, _, resolver = L.build_company_data(wb)
-            hr_directory = L.build_hr_contact_directory(wb, companies, resolver)
+            main_wb = _get_tasks_wb() if (os.environ.get("TASKS_SPREADSHEET_KEY") or TASKS_SPREADSHEET_KEY).strip() else wb
+            companies, _, resolver = L.build_company_data(main_wb)
+            hr_directory = L.build_hr_contact_directory(main_wb, companies, resolver)
         except Exception as exc:
             return page(
                 f"""
@@ -1433,7 +1605,7 @@ def register_task_routes(
                     "deadline": deadline,
                 })
 
-            wb.save()
+            _save_tasks_wb(wb)
 
             msg = f"Assigned {len(assigned_items)} task(s) to {person['Name']}."
 
@@ -1569,7 +1741,7 @@ def register_task_routes(
         reminder_deadline = L.clean(request.form.get("reminder_deadline"))
         overwrite_deadline = bool(request.form.get("overwrite_deadline"))
         try:
-            wb = get_wb()
+            wb = _get_tasks_wb()
             ws_p, cols_p, people = _load_assignees(wb)
             ws_t, cols_t, tasks = _load_assignments(wb)
             person = _find_person_by_id(people, person_id)
@@ -1621,7 +1793,7 @@ def register_task_routes(
                 custom_note=custom_note,
             )
             _write_row_dict(ws_p, cols_p, person["_row"], {"Last Reminded At": _now_ist()})
-            wb.save()
+            _save_tasks_wb(wb)
 
             dl_msg = f", set deadline {reminder_deadline} on {dl_updated} task(s)" if dl_updated else ""
             return redirect(
@@ -1642,7 +1814,7 @@ def register_task_routes(
         reminder_deadline = L.clean(request.form.get("reminder_deadline"))
         overwrite_deadline = bool(request.form.get("overwrite_deadline"))
         try:
-            wb = get_wb()
+            wb = _get_tasks_wb()
             ws_p, cols_p, people = _load_assignees(wb)
             ws_t, cols_t, tasks = _load_assignments(wb)
             pw = resolve_pw(request.form)
@@ -1697,7 +1869,7 @@ def register_task_routes(
                 except Exception:
                     failed_names.append(p["Name"])
 
-            wb.save()
+            _save_tasks_wb(wb)
             msg = f"Sent reminders to {sent_count} person(s)."
             if total_dl_updated:
                 msg += f" Set deadline {reminder_deadline} on {total_dl_updated} task(s)."
@@ -1728,7 +1900,7 @@ def register_task_routes(
             )
 
         try:
-            wb = get_wb()
+            wb = _get_tasks_wb()
             _, _, people = _load_assignees(wb)
             ws_t, cols_t, tasks = _load_assignments(wb)
 
@@ -1756,7 +1928,7 @@ def register_task_routes(
                 updates["Help Requested"] = "No"
 
             _write_row_dict(ws_t, cols_t, target_task["_row"], updates)
-            wb.save()
+            _save_tasks_wb(wb)
 
             msg = f"Reply posted on {target_task['Company Name']} ✓"
 
@@ -1796,7 +1968,7 @@ def register_task_routes(
     @mail_login_required
     def admin_resend_key(person_id):
         try:
-            wb = get_wb()
+            wb = _get_tasks_wb()
             _, _, people = _load_assignees(wb)
             _, _, tasks = _load_assignments(wb)
             person = _find_person_by_id(people, person_id)
@@ -1862,7 +2034,7 @@ def register_task_routes(
     @mail_login_required
     def admin_delete_person(person_id):
         try:
-            wb = get_wb()
+            wb = _get_tasks_wb()
             ws_p, cols_p, people = _load_assignees(wb)
             person = _find_person_by_id(people, person_id)
             if not person:
@@ -1870,7 +2042,7 @@ def register_task_routes(
                     url_for("admin_tasks_dashboard", msg="Person not found.")
                 )
             _write_row_dict(ws_p, cols_p, person["_row"], {"Status": "Deleted"})
-            wb.save()
+            _save_tasks_wb(wb)
             return redirect(
                 url_for(
                     "admin_tasks_dashboard",
@@ -1890,7 +2062,7 @@ def register_task_routes(
     @mail_login_required
     def admin_edit_task(task_id):
         try:
-            wb = get_wb()
+            wb = _get_tasks_wb()
             ws_t, cols_t, tasks = _load_assignments(wb)
 
             target_task = None
@@ -1944,7 +2116,7 @@ def register_task_routes(
                     "Last Updated": now,
                 },
             )
-            wb.save()
+            _save_tasks_wb(wb)
             return redirect(
                 url_for(
                     "admin_tasks_dashboard",
@@ -1964,7 +2136,7 @@ def register_task_routes(
     @mail_login_required
     def admin_delete_task(task_id):
         try:
-            wb = get_wb()
+            wb = _get_tasks_wb()
             ws_t, cols_t, tasks = _load_assignments(wb)
             for t in tasks:
                 if t.get("Task ID") == task_id:
@@ -1974,7 +2146,7 @@ def register_task_routes(
                         t["_row"],
                         {"Task Status": "Deleted", "Last Updated": _now_ist()},
                     )
-                    wb.save()
+                    _save_tasks_wb(wb)
                     return redirect(
                         url_for(
                             "admin_tasks_dashboard",
@@ -2005,7 +2177,7 @@ def register_task_routes(
 
         if raw_key:
             try:
-                wb = get_wb()
+                wb = _get_tasks_wb()
                 _, _, people = _load_assignees(wb)
                 _, _, all_tasks = _load_assignments(wb)
 
@@ -2067,7 +2239,7 @@ def register_task_routes(
     def task_portal_home():
         flash_msg = request.args.get("msg") or None
         try:
-            wb = get_wb()
+            wb = _get_tasks_wb()
             person, mode, only_task_id = _get_session_context(wb)
             if not person:
                 return redirect(url_for("task_portal_entry"))
@@ -2166,7 +2338,7 @@ def register_task_routes(
         flash_msg = request.args.get("msg") or None
 
         try:
-            wb = get_wb()
+            wb = _get_tasks_wb()
             person, mode, only_task_id = _get_session_context(wb)
             if not person:
                 return redirect(url_for("task_portal_entry"))
@@ -2235,7 +2407,7 @@ def register_task_routes(
                         "Last Updated": now,
                     },
                 )
-                wb.save()
+                _save_tasks_wb(wb)
                 return redirect(
                     url_for(
                         "task_item_view",
@@ -2342,7 +2514,7 @@ def register_task_routes(
                         "Last Updated": now,
                     },
                 )
-                wb.save()
+                _save_tasks_wb(wb)
 
                 return redirect(
                     url_for(
@@ -2382,7 +2554,7 @@ def register_task_routes(
                     updates["Help Requested"] = "Yes"
 
                 _write_row_dict(ws_t, cols_t, task["_row"], updates)
-                wb.save()
+                _save_tasks_wb(wb)
 
                 pw = resolve_pw(request.form)
                 if pw:
